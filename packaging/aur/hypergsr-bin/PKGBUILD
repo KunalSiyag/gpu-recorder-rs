@@ -2,7 +2,7 @@
 pkgname=hypergsr-bin
 _pkgname=hypergsr
 _appid=io.github.KunalSiyag.gpu_recorder_rs
-pkgver=1.3.0
+pkgver=1.3.1
 pkgrel=1
 pkgdesc="Screen recorder for Linux Wayland whose camera follows your cursor (prebuilt)"
 arch=('x86_64')
@@ -13,7 +13,7 @@ depends=('cairo' 'ffmpeg' 'gcc-libs' 'glib2' 'glibc' 'gtk4' 'gtk4-layer-shell' '
 provides=("${_pkgname}")
 conflicts=("${_pkgname}" "${_pkgname}-git")
 source=("${_pkgname}-v${pkgver}-linux-x86_64.tar.gz::${url}/releases/download/v${pkgver}/${_pkgname}-v${pkgver}-linux-x86_64.tar.gz")
-sha256sums=('6a08e976b86467f4d271d62ebc4c5c59fc77196902a0b68b15b218933b75ae1e')
+sha256sums=('249b98423e85fab1e0705a6fbdb834d0374429ef35a712213114acb8d362a8ea')
 
 package() {
   install -Dm755 target/release/gpu-recorder-rs "${pkgdir}/usr/bin/gpu-recorder-rs"
