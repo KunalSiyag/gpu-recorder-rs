@@ -99,7 +99,7 @@ pub fn tools() -> Vec<Value> {
             json!({
                 "camera": one_of(&["off", "left", "right"], "Record the camera, and the side it sits on"),
                 "camera_name": text("Which camera, if status lists several to choose from; a part of its name is enough"),
-                "blur": one_of(&["off", "soft", "strong"], "Blur the room behind the user"),
+                "blur": one_of(&["off", "soft", "strong"], "Blur the room behind the user; only they can blur it less"),
                 "follow_face": flag("Keep the user's face in the right place of the camera's picture, moving along when they do"),
                 "layout": one_of(&layouts[..4], "Layout to start with, the same as layout sets before a recording: a round bubble, a card in the corner, split screen, or only the camera"),
                 "sound": one_of(&["off", "system", "microphone", "both"], "What to hear in the video"),
@@ -204,7 +204,7 @@ pub fn tools() -> Vec<Value> {
                 "format": one_of(&["mp4", "webm", "gif"], "File type"),
                 "background": text("Backdrop, as in setup"),
                 "auto_zoom": flag("Zoom in where the user clicked"),
-                "blur": one_of(&["off", "soft", "strong"], "Blur the room behind the user"),
+                "blur": one_of(&["off", "soft", "strong"], "Blur the room behind the user; only they can blur it less"),
                 "follow_face": flag("Keep the user's face in the right place of the camera's picture"),
             }), &[]),
     ]

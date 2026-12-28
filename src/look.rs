@@ -11,12 +11,58 @@ use std::time::{Duration, Instant};
 /// Wide enough to read what is on a screen.
 const WIDTH: u32 = 1280;
 
+/// The boxes in `data`: what each is, and what is in it.
+fn boxes(mut data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    std::iter::from_fn(move || {
+        let size = u32::from_be_bytes(data.get(..4)?.try_into().ok()?) as usize;
+        let found = (data.get(4..8)?, data.get(8..size)?);
+        data = &data[size..];
+        Some(found)
+    })
+}
+
+fn inside<'a>(data: &'a [u8], kind: &[u8]) -> Option<&'a [u8]> {
+    boxes(data).find(|b| b.0 == kind).map(|b| b.1)
+}
+
+/// A big-endian number of `len` bytes at `at`.
+fn number(data: &[u8], at: usize, len: usize) -> Option<u64> {
+    data.get(at..at + len).map(|b| b.iter().fold(0, |n, &b| n << 8 | u64::from(b)))
+}
+
+/// The video track of a `moov`: its number, and its ticks per second.
+fn video_track(moov: &[u8]) -> Option<(u64, u64)> {
+    boxes(moov).filter(|b| b.0 == b"trak").find_map(|(_, trak)| {
+        let media = inside(trak, b"mdia")?;
+        if inside(media, b"hdlr")?.get(8..12)? != b"vide" {
+            return None;
+        }
+        // Version 1 has times of 8 bytes before the number that is wanted.
+        let at = |b: &[u8]| if b.first() == Some(&1) { 20 } else { 12 };
+        let (head, clock) = (inside(trak, b"tkhd")?, inside(media, b"mdhd")?);
+        Some((number(head, at(head), 4)?, number(clock, at(clock), 4)?))
+    })
+}
+
+/// When the pictures of the `moof` of `track` begin, in its ticks.
+fn begins(moof: &[u8], track: u64) -> Option<u64> {
+    boxes(moof).filter(|b| b.0 == b"traf").find_map(|(_, traf)| {
+        if number(inside(traf, b"tfhd")?, 4, 4)? != track {
+            return None;
+        }
+        let time = inside(traf, b"tfdt")?;
+        number(time, 4, if time.first() == Some(&1) { 8 } else { 4 })
+    })
+}
+
 /// The newest complete part of a fragmented MP4 that is still being written,
-/// with the beginning of the file, which makes it playable.
-fn last_fragment(file: &mut File) -> Result<Vec<u8>> {
+/// with the beginning of the file, which makes it playable. Also the second of
+/// the video at which that part begins, if the file says.
+fn last_fragment(file: &mut File) -> Result<(Vec<u8>, Option<f64>)> {
     let len = file.metadata()?.len();
     let (mut at, mut out) = (0u64, Vec::new());
     let (mut open, mut last) = (None, None);
+    let (mut track, mut first) = (None, None);
     while at + 8 <= len {
         file.seek(SeekFrom::Start(at))?;
         let mut head = [0u8; 16];
@@ -33,16 +79,34 @@ fn last_fragment(file: &mut File) -> Result<Vec<u8>> {
             break;
         }
         match &head[4..8] {
-            b"ftyp" | b"moov" => copy(file, at, size, &mut out)?,
-            b"moof" => open = Some(at),
+            b"ftyp" => copy(file, at, size, &mut out)?,
+            b"moov" => {
+                let from = out.len();
+                copy(file, at, size, &mut out)?;
+                track = inside(&out[from..], b"moov").and_then(video_track);
+            }
+            b"moof" => {
+                open = Some(at);
+                if let (None, Some((id, _))) = (first, track) {
+                    let mut moof = Vec::new();
+                    copy(file, at, size, &mut moof)?;
+                    first = inside(&moof, b"moof").and_then(|m| begins(m, id));
+                }
+            }
             b"mdat" => last = open.take().map(|start| (start, at + size - start)).or(last),
             _ => {}
         }
         at += size;
     }
     let (start, size) = last.context("nothing has been recorded yet; try again in a few seconds")?;
+    let from = out.len();
     copy(file, start, size, &mut out)?;
-    Ok(out)
+    // Counted from the first picture, which is where the video begins.
+    let since = track.zip(first).and_then(|((id, ticks), first)| {
+        let newest = inside(&out[from..], b"moof").and_then(|m| begins(m, id))?;
+        (ticks > 0).then(|| newest.saturating_sub(first) as f64 / ticks as f64)
+    });
+    Ok((out, since))
 }
 
 fn copy(file: &mut File, at: u64, size: u64, out: &mut Vec<u8>) -> Result<()> {
@@ -55,10 +119,15 @@ fn copy(file: &mut File, at: u64, size: u64, out: &mut Vec<u8>) -> Result<()> {
 }
 
 /// Saves the newest picture of a running capture as a JPEG. It is up to four
-/// seconds old, and older while the encoder cannot keep up.
-pub fn at_capture(capture: &Path, picture: &Path) -> Result<()> {
+/// seconds old, and older while the encoder cannot keep up. Nothing from
+/// before second `not_before` of the video is shown.
+pub fn at_capture(capture: &Path, picture: &Path, not_before: f64) -> Result<()> {
+    let (data, begins) = last_fragment(&mut File::open(capture)?)?;
+    if not_before > 0.0 && !begins.is_some_and(|b| b >= not_before) {
+        bail!("nothing has been written since the recording went on; try again in a few seconds");
+    }
     let part = picture.with_extension("part.mp4");
-    std::fs::write(&part, last_fragment(&mut File::open(capture)?)?)?;
+    std::fs::write(&part, data)?;
     // Twice a second and overwritten each time: the last one stays.
     let result = to_jpeg(&["-i"], &part, &["-vf", &format!("fps=2,{}", scale()), "-update", "1"], picture);
     let _ = std::fs::remove_file(&part);
@@ -129,7 +198,7 @@ mod tests {
             .unwrap();
         assert!(made.success());
         let light = |file: &Path| {
-            at_capture(file, &jpg).unwrap();
+            at_capture(file, &jpg, 0.0).unwrap();
             let img = image::open(&jpg).unwrap().to_luma8();
             img.pixels().map(|p| p.0[0] as f32).sum::<f32>() / img.pixels().len() as f32
         };
@@ -140,7 +209,27 @@ mod tests {
         let earlier = light(&cut);
         assert!(end > 170.0 && earlier > 60.0 && earlier < end - 20.0, "{earlier} then {end}");
         std::fs::write(&cut, &bytes[..40]).unwrap();
-        assert!(at_capture(&cut, &jpg).unwrap_err().to_string().contains("nothing has been recorded"));
+        assert!(at_capture(&cut, &jpg, 0.0).unwrap_err().to_string().contains("nothing has been recorded"));
+
+        // After a pause that ended at second 5, only the part from there on.
+        at_capture(&whole, &jpg, 5.0).unwrap();
+        assert!(at_capture(&whole, &jpg, 5.1).unwrap_err().to_string().contains("since the recording went on"));
+        // The same with sound that began two seconds before the first picture,
+        // as in a capture: seconds count from the picture.
+        let both = dir.join("c.mp4");
+        let made = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=duration=8"])
+            .args(["-itsoffset", "2", "-f", "lavfi", "-i", "testsrc=s=320x180:r=10:d=6"])
+            .args(["-map", "1:v", "-map", "0:a", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"])
+            .args(["-g", "10", "-keyint_min", "10", "-sc_threshold", "0", "-c:a", "aac"])
+            .args(["-copyts", "-avoid_negative_ts", "make_zero"])
+            .args(["-movflags", "+frag_keyframe+empty_moov+default_base_moof+delay_moov"])
+            .arg(&both)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let begins = last_fragment(&mut File::open(&both).unwrap()).unwrap().1.unwrap();
+        assert!((4.9..5.1).contains(&begins), "{begins}");
 
         at_video(&whole, 0.0, &jpg).unwrap();
         assert!(image::open(&jpg).unwrap().to_luma8().get_pixel(5, 5).0[0] < 40);

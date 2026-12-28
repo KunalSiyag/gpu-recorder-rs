@@ -8,7 +8,7 @@ use crate::encoder::{
 use crate::edit;
 use crate::journal::{self, Journal};
 use crate::project::Project;
-use crate::settings::{CameraLayout, CaptureSource, RecorderSettings, Region};
+use crate::settings::{CameraLayout, CaptureSource, RecorderSettings, Region, RoomBlur};
 use crate::live::Live;
 use crate::speech::{self, Pace, Retake, Span};
 use crate::studio_render::{self, RenderJob};
@@ -116,6 +116,10 @@ pub struct StudioState {
     part_cuts: Vec<(f64, f64)>,
     /// Video time of the running part when Pause was pressed.
     paused_at: Option<f64>,
+    /// When the recording last went on after a pause or a break, and where
+    /// that is in the video time of the running part (0 in a new part).
+    resumed_at: Option<std::time::SystemTime>,
+    resumed_sec: f64,
     /// Seconds to count down once the first part is running.
     countdown_pending: u32,
     /// When the countdown ends.
@@ -201,6 +205,8 @@ impl StudioState {
             capture_target: None,
             part_cuts: Vec::new(),
             paused_at: None,
+            resumed_at: None,
+            resumed_sec: 0.0,
             countdown_pending: 0,
             countdown_end: None,
             webcam: None,
@@ -255,6 +261,46 @@ impl StudioState {
         self.paused_at.is_some()
     }
 
+    /// Paused, broken off, or not yet going again: what the camera and the
+    /// screen show now is not for anyone else.
+    pub fn is_private(&self) -> bool {
+        let starting_again = !self.recorded_parts.is_empty() && self.encoder_session.is_some();
+        self.paused_at.is_some() || self.capture_paused.is_some() || starting_again && self.recording_start.is_none()
+    }
+
+    /// When it last stopped being private, and where that is in the video
+    /// time of the running part.
+    pub fn resumed(&self) -> (Option<std::time::SystemTime>, f64) {
+        (self.resumed_at, self.resumed_sec)
+    }
+
+    /// How much the room is blurred in live pictures: as in the video that is
+    /// being recorded, or more if more has been asked for since.
+    pub fn live_blur(&self) -> RoomBlur {
+        let recorded = self.recording_settings.as_ref().map(|s| s.room_blur);
+        recorded.map_or(self.settings.room_blur, |b| b.max(self.settings.room_blur))
+    }
+
+    /// A recording with a camera that shows `shot`, as far as pictures of it
+    /// are concerned.
+    #[cfg(test)]
+    pub(crate) fn rehearse(&mut self, blur: RoomBlur, shot: &Path) {
+        self.recording_settings = Some(RecorderSettings { room_blur: blur, ..self.settings.clone() });
+        self.settings.room_blur = blur;
+        self.webcam = Some(crate::webcam::WebcamRecorder::showing(shot));
+        self.recorded_parts = vec![FinishedCapture::default()];
+        self.recording_start = Some(Instant::now());
+    }
+
+    /// The Pause button, without a capture to go with it.
+    #[cfg(test)]
+    pub(crate) fn pause_for_test(&mut self, on: bool) {
+        self.paused_at = on.then_some(1.0);
+        if !on {
+            (self.resumed_sec, self.resumed_at) = (2.0, Some(std::time::SystemTime::now()));
+        }
+    }
+
     /// Pauses or continues the running recording, and returns whether it is
     /// paused now. Does nothing before the countdown is over.
     pub fn toggle_pause(&mut self) -> bool {
@@ -268,6 +314,8 @@ impl StudioState {
         match self.paused_at.take() {
             Some(from) => {
                 self.part_cuts.push((from, t));
+                self.resumed_sec = t;
+                self.resumed_at = Some(std::time::SystemTime::now());
                 self.cursor_tracker.push_keystroke("● REC Continued", now);
             }
             None => {
@@ -344,6 +392,9 @@ impl StudioState {
             self.part_cuts.push((0.0, f64::from(n)));
         }
         if self.recording_start.is_some() {
+            if !self.recorded_parts.is_empty() {
+                self.resumed_at = Some(std::time::SystemTime::now());
+            }
             self.note();
         }
     }
@@ -843,6 +894,8 @@ impl StudioState {
         self.parts_elapsed_sec = 0.0;
         self.part_cuts.clear();
         self.paused_at = None;
+        self.resumed_at = None;
+        self.resumed_sec = 0.0;
         self.countdown_end = None;
         self.countdown_pending = settings.countdown_sec;
         self.capture_target = Some((capture_path.clone(), CaptureOptions { repick: false, ..options }));
@@ -914,6 +967,7 @@ impl StudioState {
         let live_sec = self.live_video_sec();
         let cuts = self.take_part_cuts();
         self.recording_start = None;
+        self.resumed_sec = 0.0;
         let mut done = session.finish_capture();
         let kept = done.keep_sec.or(live_sec).unwrap_or(0.0);
         self.parts_elapsed_sec += (kept - cut_total(&cuts, kept)).max(0.0) as f32;
@@ -1408,7 +1462,7 @@ fn set_aside_damaged(parts: &mut Vec<FinishedCapture>) -> Option<String> {
         parts.retain(|part| {
             let fine = fine.next() == Some(true);
             if !fine {
-                let aside = named(&part.path, "damaged");
+                let aside = shown(&named(&part.path, "damaged"));
                 let moved = std::fs::rename(&part.path, &aside).is_ok();
                 kept_as.push(file_name(if moved { &aside } else { &part.path }));
             }
@@ -1456,7 +1510,7 @@ impl Files {
     /// Where a video is written until it is complete.
     fn half_done(&self) -> PathBuf {
         let name = file_name(&self.joined).replace(".joined.capture", ".rendering");
-        self.joined.with_file_name(format!(".{name}"))
+        self.joined.with_file_name(format!(".{}", name.trim_start_matches('.')))
     }
 
     fn delete(&self) {
@@ -1475,7 +1529,7 @@ impl Files {
         let mut names = Vec::new();
         for capture in &self.captures {
             if std::fs::metadata(capture).is_ok_and(|m| m.len() > 0) {
-                let uncut = named(capture, "uncut");
+                let uncut = shown(&named(capture, "uncut"));
                 let kept_at = if std::fs::rename(capture, &uncut).is_ok() { &uncut } else { capture };
                 names.push(file_name(kept_at));
             } else {
@@ -1485,7 +1539,9 @@ impl Files {
         }
         delete_capture(&self.joined);
         if self.webcam.is_file() {
-            names.push(file_name(&self.webcam));
+            let kept_at = shown(&self.webcam);
+            let moved = std::fs::rename(&self.webcam, &kept_at).is_ok();
+            names.push(file_name(if moved { &kept_at } else { &self.webcam }));
         }
         format!("What was recorded, with countdown and pauses, is in {}: {}", self.folder().display(), names.join(", "))
     }
@@ -1616,13 +1672,15 @@ const CAPTURE_SUFFIX: &str = ".capture.mp4";
 
 /// Creates the raw capture file of a recording started at `stamp`, so that
 /// two recordings in one second do not share files; FFmpeg may not create it
-/// for a while.
+/// for a while. It is hidden, and so is all that is named after it: a file
+/// manager would make previews of files that still grow and are soon deleted,
+/// and COSMIC's never ends when they are.
 fn claim_capture_path(dir: &Path, stamp: &str) -> Result<PathBuf> {
     let _ = std::fs::create_dir_all(dir);
     let mut n = 1;
     loop {
         let suffix = if n == 1 { String::new() } else { format!("-{n}") };
-        let path = dir.join(format!("HyperGSR_{stamp}{suffix}{CAPTURE_SUFFIX}"));
+        let path = dir.join(format!(".HyperGSR_{stamp}{suffix}{CAPTURE_SUFFIX}"));
         n += 1;
         if final_path(&path).exists() {
             continue;
@@ -1639,6 +1697,12 @@ fn claim_capture_path(dir: &Path, stamp: &str) -> Result<PathBuf> {
 /// `HyperGSR_<time>.part2.capture.mp4`.
 fn part_path(capture: &Path, n: usize) -> PathBuf {
     named(capture, &format!("part{n}"))
+}
+
+/// The name under which a hidden working file is left to the user.
+fn shown(path: &Path) -> PathBuf {
+    let name = file_name(path);
+    path.with_file_name(name.strip_prefix('.').unwrap_or(&name))
 }
 
 fn file_name(path: &Path) -> String {
@@ -1860,11 +1924,11 @@ fn webcam_path(capture: &Path) -> PathBuf {
     capture.with_file_name(format!("{stem}.webcam.mkv"))
 }
 
-/// `HyperGSR_<time>.capture.mp4` becomes `HyperGSR_<time>.mp4`.
+/// `.HyperGSR_<time>.capture.mp4` becomes `HyperGSR_<time>.mp4`.
 fn final_path(capture: &std::path::Path) -> PathBuf {
     let name = capture.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let stem = name.strip_suffix(CAPTURE_SUFFIX).unwrap_or(&name);
-    capture.with_file_name(format!("{}.mp4", stem.trim_end_matches(".mp4")))
+    shown(&capture.with_file_name(format!("{}.mp4", stem.trim_end_matches(".mp4"))))
 }
 
 /// Keeps the cursor telemetry of recent recordings for debugging and re-renders.
@@ -2110,10 +2174,10 @@ mod tests {
     fn a_capture_never_shares_a_name_or_waits_for_a_folder() {
         let dir = std::env::temp_dir().join(format!("hgsr-claim-{}", std::process::id()));
         let name = |p: PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
-        assert_eq!(name(claim_capture_path(&dir, "now").unwrap()), "HyperGSR_now.capture.mp4");
-        assert_eq!(name(claim_capture_path(&dir, "now").unwrap()), "HyperGSR_now-2.capture.mp4");
+        assert_eq!(name(claim_capture_path(&dir, "now").unwrap()), ".HyperGSR_now.capture.mp4");
+        assert_eq!(name(claim_capture_path(&dir, "now").unwrap()), ".HyperGSR_now-2.capture.mp4");
         std::fs::write(dir.join("HyperGSR_now-3.mp4"), "").unwrap();
-        assert_eq!(name(claim_capture_path(&dir, "now").unwrap()), "HyperGSR_now-4.capture.mp4");
+        assert_eq!(name(claim_capture_path(&dir, "now").unwrap()), ".HyperGSR_now-4.capture.mp4");
         // A folder that cannot be made (a drive that is not there) is an error.
         let gone = dir.join("HyperGSR_now-3.mp4").join("folder");
         assert!(claim_capture_path(&gone, "now").unwrap_err().to_string().contains("choose another folder"));
@@ -2125,5 +2189,42 @@ mod tests {
         let p = std::path::Path::new("/v/HyperGSR_2026-10-23_01-02-03.capture.mp4");
         assert_eq!(final_path(p), PathBuf::from("/v/HyperGSR_2026-10-23_01-02-03.mp4"));
         assert_eq!(final_path(std::path::Path::new("/v/a.mp4")), PathBuf::from("/v/a.mp4"));
+        let hidden = std::path::Path::new("/v/.HyperGSR_2026-10-23_01-02-03.capture.mp4");
+        assert_eq!(final_path(hidden), PathBuf::from("/v/HyperGSR_2026-10-23_01-02-03.mp4"));
+    }
+
+    /// Nothing a file manager could make a preview of appears while recording;
+    /// footage that cannot be saved does.
+    #[test]
+    fn working_files_are_hidden_until_they_are_left_to_the_user() {
+        let dir = std::env::temp_dir().join(format!("hgsr-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let names = || {
+            let mut all: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| file_name(&e.path())).collect();
+            all.sort();
+            all
+        };
+        let capture = claim_capture_path(&dir, "now").unwrap();
+        let part = part_path(&capture, 2);
+        let files = Files {
+            captures: vec![capture.clone(), part.clone()],
+            joined: named(&capture, "joined"),
+            webcam: webcam_path(&capture),
+        };
+        let track = crate::cursor_track::track_path(&capture);
+        for file in [&capture, &part, &files.joined, &files.webcam, &files.half_done(), &track] {
+            std::fs::write(file, "x").unwrap();
+        }
+        let journal = Journal::create(&capture).unwrap();
+        assert!(names().iter().all(|n| n.starts_with(".HyperGSR_now.")), "{:?}", names());
+        assert_eq!(journal::all_in(&dir).len(), 1, "a crashed recording is found again");
+        drop(journal);
+
+        let _ = std::fs::remove_file(files.half_done());
+        let told = files.hand_over();
+        let seen: Vec<String> = names().into_iter().filter(|n| !n.starts_with('.')).collect();
+        assert_eq!(seen, ["HyperGSR_now.part2.uncut.capture.mp4", "HyperGSR_now.uncut.capture.mp4", "HyperGSR_now.webcam.mkv"]);
+        assert!(seen.iter().all(|n| told.contains(n.as_str())) && !told.contains(" .Hyper"), "{told}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

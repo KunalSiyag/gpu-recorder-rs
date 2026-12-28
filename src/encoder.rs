@@ -234,6 +234,7 @@ pub fn portal_cursor_metadata() -> bool {
 }
 
 /// Result of stopping a capture.
+#[cfg_attr(test, derive(Default))]
 pub struct FinishedCapture {
     pub path: PathBuf,
     pub zoom_events: Vec<RecordedZoomEvent>,

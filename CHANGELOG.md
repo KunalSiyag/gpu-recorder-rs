@@ -2,6 +2,15 @@
 
 All notable changes to HyperGSR. Versions follow [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Fixed
+
+- **An AI agent can no longer lower the room blur**, in the settings or for one check of the camera; it can only blur more. Its live pictures are blurred at least as much as the video being recorded.
+- **An agent gets no picture of a pause**, also not in the first seconds after it, when the newest picture could still be one from the pause.
+- The consent dialog's **Always** counts for any agent, and the README now says so. It also said that an agent learns nothing from before you let it in: it hears no live events from before, but it can open your earlier HyperGSR recordings.
+- Files of a recording that is still running are hidden (`.HyperGSR_…`). COSMIC's file manager kept a processor core busy with previews of them long after they were gone. Footage that cannot be saved is still left to you under a visible name.
+
 ## 1.3.0 (2026-12-28)
 
 ### Added

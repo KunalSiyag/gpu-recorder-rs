@@ -750,6 +750,7 @@ fn setup(state: &SharedStudioState, args: &Args) -> Result<Value> {
     if camera.is_some_and(|c| c != Webcam::Off) && crate::webcam::device(None).is_none() {
         bail!("no camera was found");
     }
+    keep_blur(blur, state.lock().settings.room_blur)?;
     if source == Some(CaptureSource::Region) && state.lock().settings.region.is_none() {
         bail!("no area has been drawn yet; ask the user to choose one in HyperGSR under Studio, Area");
     }
@@ -784,6 +785,19 @@ fn setup(state: &SharedStudioState, args: &Args) -> Result<Value> {
         out["note"] = "The running recording keeps its settings; these are for the next one.".into();
     }
     Ok(out)
+}
+
+/// An agent may blur the room more, never less: its own pictures show the
+/// room as the user has it.
+fn keep_blur(asked: Option<RoomBlur>, now: RoomBlur) -> Result<()> {
+    if asked.is_some_and(|b| b < now) {
+        bail!(
+            "nothing was done: only the user can blur their room less than it is, which is {}. Ask them to change it \
+             in HyperGSR",
+            name_of(&BLURS, now)
+        );
+    }
+    Ok(())
 }
 
 /// Bytes in a script: two hours of talking.
@@ -1055,17 +1069,20 @@ fn mark(state: &SharedStudioState, args: &Args) -> Result<Value> {
 
 fn look(state: &SharedStudioState, args: &Args) -> Result<Value> {
     let what = args.choice("what", &[("camera", 0), ("screen", 1), ("video", 2)])?.unwrap_or(0);
-    let (camera, screen, recording, phase) = {
+    let (camera, screen, recording, private, resumed, blur) = {
         let g = state.lock();
         let (camera, screen) = g.live_files();
-        (camera, screen, g.is_recording(), g.phase())
+        (camera, screen, g.is_recording(), g.is_private(), g.resumed(), g.live_blur())
     };
-    if phase == Phase::Paused && what != 2 {
-        bail!(
+    let in_pause = || {
+        anyhow::anyhow!(
             "the recording is paused, and what the {} shows in a pause is private. Look when they have gone on; a \
              note can ask them to",
             if what == 0 { "camera" } else { "screen" }
-        );
+        )
+    };
+    if private && what != 2 {
+        return Err(in_pause());
     }
     let picture = new_picture()?;
     let mut out = json!({ "picture": picture.display().to_string() });
@@ -1084,7 +1101,11 @@ fn look(state: &SharedStudioState, args: &Args) -> Result<Value> {
                 "there is no picture of the camera in this recording; it is off, or the recording was started \
                  before you were allowed to see it",
             )?;
-            let blur = state.lock().settings.room_blur;
+            // The picture there may be one from the pause still.
+            let taken = std::fs::metadata(&shot).and_then(|m| m.modified())?;
+            if resumed.0.is_some_and(|at| taken < at + CAMERA_LAG) {
+                bail!("the recording has only just gone on; look again in a few seconds");
+            }
             if blur == RoomBlur::Off {
                 std::fs::copy(shot, &picture)?;
             } else {
@@ -1094,7 +1115,8 @@ fn look(state: &SharedStudioState, args: &Args) -> Result<Value> {
         }
         1 => {
             let capture = screen.context("the screen can only be seen while it is being recorded")?;
-            crate::look::at_capture(&capture, &picture)?;
+            let not_before = if resumed.1 > 0.0 { resumed.1 + SCREEN_LAG } else { 0.0 };
+            crate::look::at_capture(&capture, &picture, not_before)?;
             let note = "The newest that is written: a few seconds old, up to 15 when the computer is busy. Without the \
                         camera.";
             out["note"] = note.into();
@@ -1116,8 +1138,22 @@ fn look(state: &SharedStudioState, args: &Args) -> Result<Value> {
             }
         }
     }
+    // A pause may have begun while the picture was taken.
+    if what != 2 {
+        let g = state.lock();
+        if g.is_private() || g.resumed() != resumed {
+            let _ = std::fs::remove_file(&picture);
+            return Err(in_pause());
+        }
+    }
     Ok(out)
 }
+
+/// The camera's picture is renewed every second, and is up to a second old
+/// when it is written; this leaves one more to spare.
+const CAMERA_LAG: Duration = Duration::from_secs(3);
+/// Seconds between what a screen shows and when its picture is stamped.
+const SCREEN_LAG: f64 = 0.25;
 
 // ---------------------------------------------------------- after the take
 
@@ -1340,6 +1376,7 @@ fn edit_recording(state: &SharedStudioState, args: &Args) -> Result<Value> {
     }
     if blur.is_some() || follow_face.is_some() {
         let cam = job.webcam.as_mut().context("this recording has no camera kept with it")?;
+        keep_blur(blur, cam.blur)?;
         cam.blur = blur.unwrap_or(cam.blur);
         cam.follow = follow_face.unwrap_or(cam.follow);
     }
@@ -1537,6 +1574,62 @@ mod tests {
         assert_eq!((a.before(&claude), a.before(&guest("Other", "other"))), (7, u64::MAX));
         a.forget();
         assert_eq!(a.allows(AgentAccess::Ask, &claude), None);
+    }
+
+    #[test]
+    fn an_agent_cannot_take_the_blur_off_the_room() {
+        use RoomBlur::{Off, Soft, Strong};
+        for (asked, now) in [(Off, Soft), (Off, Strong), (Soft, Strong)] {
+            assert!(keep_blur(Some(asked), now).unwrap_err().to_string().contains("only the user"));
+        }
+        for (asked, now) in [(None, Strong), (Some(Strong), Soft), (Some(Soft), Soft), (Some(Off), Off)] {
+            assert!(keep_blur(asked, now).is_ok());
+        }
+
+        // Stripes where the room would be: blurred, they are gone.
+        let dir = std::env::temp_dir().join(format!("hypergsr-blur-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot = dir.join("camera.jpg");
+        let stripes = image::RgbImage::from_fn(640, 360, |x, _| image::Rgb([if x / 8 % 2 == 0 { 40 } else { 200 }; 3]));
+        stripes.save(&shot).unwrap();
+        let state: SharedStudioState = Arc::new(Mutex::new(crate::state::StudioState::new(640, 360)));
+        state.lock().rehearse(Strong, &shot);
+
+        let refused = setup(&state, &args(json!({ "blur": "off" }))).unwrap_err().to_string();
+        assert!(refused.contains("only the user"), "{refused}");
+        assert_eq!(state.lock().settings.room_blur, Strong);
+
+        // How much neighbouring stripes differ in the picture an agent gets.
+        let contrast = || {
+            let out = look(&state, &args(json!({ "what": "camera" }))).unwrap();
+            let picture = image::open(out["picture"].as_str().unwrap()).unwrap().to_luma8();
+            (0..40).map(|x| f32::from(picture.get_pixel(x * 8 + 4, 20).0[0])).collect::<Vec<_>>()
+                .windows(2)
+                .map(|w| (w[0] - w[1]).abs())
+                .sum::<f32>()
+                / 39.0
+        };
+        assert!(contrast() < 30.0, "{}", contrast());
+        // Whatever the settings say by now, the take is blurred.
+        state.lock().settings.room_blur = Off;
+        assert!(contrast() < 30.0, "{}", contrast());
+        // And without any blur the stripes are there, so the test can tell.
+        state.lock().rehearse(Off, &shot);
+        // Replacing the camera took its picture along.
+        stripes.save(&shot).unwrap();
+        assert!(contrast() > 100.0, "{}", contrast());
+
+        // No picture in a pause, nor right after it of what was in it.
+        let camera = args(json!({ "what": "camera" }));
+        let pause = |on: bool| state.lock().pause_for_test(on);
+        pause(true);
+        assert!(look(&state, &camera).unwrap_err().to_string().contains("private"));
+        pause(false);
+        assert!(look(&state, &camera).unwrap_err().to_string().contains("only just gone on"));
+        std::thread::sleep(CAMERA_LAG + Duration::from_millis(100));
+        stripes.save(&shot).unwrap();
+        look(&state, &camera).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

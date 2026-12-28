@@ -356,6 +356,13 @@ impl WebcamRecorder {
         Ok(Self { child: Some(child), said, path: output.to_path_buf(), spawned, snapshot, grown })
     }
 
+    /// One that records nothing and has `shot` as its picture of now.
+    #[cfg(test)]
+    pub(crate) fn showing(shot: &Path) -> Self {
+        let snapshot = Some(shot.to_path_buf());
+        Self { child: None, said: None, path: PathBuf::new(), spawned: 0.0, snapshot, grown: None }
+    }
+
     /// Where the camera is recorded to, and when it was started.
     pub fn file(&self) -> (PathBuf, f64) {
         (self.path.clone(), self.spawned)

@@ -212,7 +212,8 @@ pub fn all_in(dir: &Path) -> Vec<PathBuf> {
         .unwrap_or_default();
     found.retain(|p| {
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        name.starts_with("HyperGSR_") && name.ends_with(SUFFIX)
+        // Up to 1.3.0 they were not hidden.
+        name.trim_start_matches('.').starts_with("HyperGSR_") && name.ends_with(SUFFIX)
     });
     found.sort();
     found

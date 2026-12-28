@@ -50,7 +50,7 @@ pub enum Webcam {
 }
 
 /// How much the room behind the speaker is blurred.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, PartialOrd, Ord)]
 pub enum RoomBlur {
     #[default]
     Off,
