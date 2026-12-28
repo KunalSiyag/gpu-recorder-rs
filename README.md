@@ -13,7 +13,7 @@
 [![Stars](https://img.shields.io/github/stars/KunalSiyag/gpu-recorder-rs?style=flat-square&color=a1a1a1&labelColor=262626)](https://github.com/KunalSiyag/gpu-recorder-rs/stargazers)
 
 **[Website](https://kunalsiyag.github.io/gpu-recorder-rs/)** ·
-**[Download v1.3.0](https://github.com/KunalSiyag/gpu-recorder-rs/releases/latest)** ·
+**[Download v1.3.1](https://github.com/KunalSiyag/gpu-recorder-rs/releases/latest)** ·
 **[Promo video (10 s, 1080p60)](https://kunalsiyag.github.io/gpu-recorder-rs/hypergsr-promo-1080p60.mp4)** ·
 **[How it works](#how-it-works)** ·
 **[Write-up on DEV](https://dev.to/kunalsiyag/cursor-following-auto-zoom-on-linux-wayland-reading-the-cursor-from-the-gpu-in-rust-4nij)** ·
@@ -233,7 +233,7 @@ To build and try the package locally, install the native build dependencies belo
 ```bash
 npm test
 npm pack
-npm install -g ./hypergsr-1.3.0.tgz --ignore-scripts
+npm install -g ./hypergsr-1.3.1.tgz --ignore-scripts
 hypergsr --report
 ```
 
@@ -270,7 +270,8 @@ flatpak install --user --reinstall hypergsr.flatpak
 On COSMIC the Flatpak prints "it appears your Wayland compositor does not support the
 Session Lock protocol" at startup. This warning is harmless: gtk4-layer-shell checks for
 every protocol it knows, and COSMIC hides the privileged session-lock protocol from
-sandboxed apps. HyperGSR never locks the screen, and the docked bar still works. The sandbox can access your
+sandboxed apps. HyperGSR never locks the screen. For the same reason the bar is an ordinary window in the Flatpak on COSMIC, so
+other windows can cover it; installed with npm or cargo, it stays on top. The sandbox can access your
 devices (for the webcam, the hardware cursor, and the encoders), your Videos folder, Wayland (or X11),
 the sound server, and the network (for Web Studio).
 Screen capture goes through the desktop portal. To
@@ -297,10 +298,10 @@ Use `packaging/aur/hypergsr-git` instead to build the latest `main` from source.
 
 ### Prebuilt binary (x86_64)
 
-Download `hypergsr-v1.3.0-linux-x86_64.tar.gz` from the [latest release](https://github.com/KunalSiyag/gpu-recorder-rs/releases/latest), then:
+Download `hypergsr-v1.3.1-linux-x86_64.tar.gz` from the [latest release](https://github.com/KunalSiyag/gpu-recorder-rs/releases/latest), then:
 
 ```bash
-tar xzf hypergsr-v1.3.0-linux-x86_64.tar.gz
+tar xzf hypergsr-v1.3.1-linux-x86_64.tar.gz
 ./target/release/gpu-recorder-rs
 ```
 

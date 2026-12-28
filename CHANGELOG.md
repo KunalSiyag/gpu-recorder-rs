@@ -2,7 +2,9 @@
 
 All notable changes to HyperGSR. Versions follow [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 1.3.1 (2026-12-29)
+
+If you record with an AI agent and the room blur on, please update.
 
 ### Fixed
 

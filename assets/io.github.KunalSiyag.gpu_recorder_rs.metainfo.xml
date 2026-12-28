@@ -54,6 +54,11 @@
     <display_length compare="ge">768</display_length>
   </requires>
   <releases>
+    <release version="1.3.1" date="2026-12-29">
+      <description>
+        <p>An AI agent can no longer lower the blur of your room, and gets no picture of a pause. Files of a running recording are hidden, so that file managers make no previews of them.</p>
+      </description>
+    </release>
     <release version="1.3.0" date="2026-12-28">
       <description>
         <p>An editor to trim and export vertical, square, WebM and GIF videos; a webcam bubble; a countdown, pause and instant replay; a smoothed studio cursor with click ripples; microphone noise reduction and voice leveling; a teleprompter that follows your voice; retakes and shortened pauses; and recording with an AI agent.</p>
