@@ -2,17 +2,20 @@
 //! quality) and how to present it (background, padding, shadow).
 
 use crate::backgrounds::{swatch_colors, PRESETS};
+use crate::ffmpeg::{mic_in_use, Mic};
 use crate::gui::{draw_rounded_rect, icon_button, set_active_segment, set_btn_text, set_name, set_pressed};
 use crate::settings::{
     AgentAccess, AudioMode, BackgroundKind, CameraLayout, CaptureSource, Quality, RecorderSettings, RoomBlur, Webcam,
 };
 use crate::speech::Pace;
 use crate::state::SharedStudioState;
+use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Button, CssProvider, DrawingArea, EventControllerMotion, Label, Orientation};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Once;
+use std::time::{Duration, Instant};
 
 const PANEL_CSS: &str = r#"
 button.swatch {
@@ -101,7 +104,24 @@ pub(crate) fn update(state: &SharedStudioState, change: impl FnOnce(&mut Recorde
     g.auto_apply_zoom_on_stop = g.settings.auto_zoom;
     g.record_audio = g.settings.audio != AudioMode::Off;
     g.target_fps = g.settings.fps;
+    crate::ffmpeg::choose_mic(g.settings.mic.as_deref());
     g.settings.save();
+}
+
+/// A row that tells which of several devices is used, and a button for the next.
+fn which_one(other: &str) -> (GtkBox, Label, Button) {
+    let row = GtkBox::new(Orientation::Horizontal, 6);
+    row.append(&crate::gui::icon("choose", 14));
+    let lbl = Label::new(None);
+    lbl.add_css_class("panel-hint");
+    lbl.set_hexpand(true);
+    lbl.set_halign(Align::Start);
+    lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    row.append(&lbl);
+    let button = Button::with_label(other);
+    button.add_css_class("action-chip");
+    row.append(&button);
+    (row, lbl, button)
 }
 
 /// What can become of the room behind the speaker.
@@ -396,6 +416,69 @@ pub fn build(state: &SharedStudioState, footer: &Label) -> GtkBox {
     audio_row.append(&clean_btn);
     rec_card.append(&audio_row);
 
+    // Only there with several microphones to choose from.
+    let (mic_row, mic_lbl, mic_btn) = which_one("Other microphone");
+    mic_btn.set_tooltip_text(Some("Until you choose one, the microphone your desktop is set to is recorded"));
+    rec_card.append(&mic_row);
+    let mics: Rc<RefCell<Vec<Mic>>> = Rc::default();
+    let show_mic = {
+        let (st, mics) = (state.clone(), mics.clone());
+        move || {
+            let s = st.lock().settings.clone();
+            let mics = mics.borrow();
+            let used = mic_in_use(&mics, s.mic.as_deref());
+            mic_row.set_visible(mics.len() > 1 && s.audio.records_microphone());
+            mic_lbl.set_text(&used.map(|m| format!("Microphone  {}", m.name)).unwrap_or_default());
+        }
+    };
+    show_mic();
+    // A microphone can be plugged in at any time, like a camera below.
+    let look_for_mics = {
+        let (mics, show_mic) = (mics.clone(), show_mic.clone());
+        let asked: Cell<Option<Instant>> = Cell::new(None);
+        move || {
+            show_mic();
+            if asked.get().is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
+                return;
+            }
+            asked.set(Some(Instant::now()));
+            let (tell, told) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || tell.send(crate::ffmpeg::mics()));
+            let (mics, show_mic) = (mics.clone(), show_mic.clone());
+            glib::spawn_future_local(async move {
+                if let Ok(found) = told.await {
+                    mics.replace(found);
+                    show_mic();
+                }
+            });
+        }
+    };
+    let look_for_mics = Rc::new(look_for_mics);
+    for button in &audio_btns {
+        let look = look_for_mics.clone();
+        button.connect_clicked(move |_| look());
+    }
+    mic_btn.connect_clicked({
+        let (st, footer) = (state.clone(), footer.clone());
+        move |_| {
+            let chosen = st.lock().settings.mic.clone();
+            let next = {
+                let mics = mics.borrow();
+                let now = mic_in_use(&mics, chosen.as_deref());
+                let i = mics.iter().position(|m| Some(m) == now).map_or(0, |i| i + 1);
+                let Some(next) = mics.get(i % mics.len().max(1)) else { return };
+                next.clone()
+            };
+            footer.set_text(&format!("✓ Records {}", next.name));
+            // Back at the desktop's own, that one is followed again.
+            update(&st, |s| s.mic = (!next.default).then_some(next.id));
+            let live = st.lock().live.clone();
+            let phase = st.lock().phase();
+            live.listen_anew(phase);
+            show_mic();
+        }
+    });
+
     let quality_row = GtkBox::new(Orientation::Horizontal, 6);
     let (fps_track, _) = {
         let st = state.clone();
@@ -504,17 +587,7 @@ pub fn build(state: &SharedStudioState, footer: &Label) -> GtkBox {
     rec_card.append(&webcam_row);
 
     // Only there with several cameras to choose from.
-    let which_row = GtkBox::new(Orientation::Horizontal, 6);
-    which_row.append(&crate::gui::icon("choose", 14));
-    let which_lbl = Label::new(None);
-    which_lbl.add_css_class("panel-hint");
-    which_lbl.set_hexpand(true);
-    which_lbl.set_halign(Align::Start);
-    which_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-    which_row.append(&which_lbl);
-    let other_btn = Button::with_label("Other camera");
-    other_btn.add_css_class("action-chip");
-    which_row.append(&other_btn);
+    let (which_row, which_lbl, other_btn) = which_one("Other camera");
     rec_card.append(&which_row);
 
     // The layout a recording starts with; it can change while recording and
@@ -646,12 +719,16 @@ pub fn build(state: &SharedStudioState, footer: &Label) -> GtkBox {
             look();
         }
     });
+    let look = Rc::new(move || {
+        look_for_camera();
+        look_for_mics();
+    });
     column.connect_map({
-        let look = look_for_camera.clone();
+        let look = look.clone();
         move |_| look()
     });
     let pointed_at = EventControllerMotion::new();
-    pointed_at.connect_enter(move |_, _, _| look_for_camera());
+    pointed_at.connect_enter(move |_, _, _| look());
     column.add_controller(pointed_at);
     ready_row.append(&check_btn);
     ready_row.append(&action(

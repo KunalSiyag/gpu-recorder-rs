@@ -164,6 +164,7 @@ impl StudioState {
             .join("recordings");
 
         let settings = RecorderSettings::load();
+        crate::ffmpeg::choose_mic(settings.mic.as_deref());
         let videos_dir = settings.recordings_dir();
         std::fs::create_dir_all(&videos_dir).ok();
         let zoom_cfg = settings.zoom_config();

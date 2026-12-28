@@ -8,7 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VideoEncoder {
@@ -316,11 +316,66 @@ const IN_TIME: &str = "asetpts=PTS-RTCSTART/1000000/TB,aresample=async=1000:flag
 /// Back to the wall clock, which stamps the video.
 const WALL_CLOCK: &str = "asetpts=PTS+RTCSTART/1000000/TB";
 
+/// A microphone: what the sound server calls it, and what people do.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mic {
+    pub id: String,
+    pub name: String,
+    /// The one the desktop is set to.
+    pub default: bool,
+}
+
+/// The microphones that are plugged in. Asking takes up to a tenth of a second.
+pub fn mics() -> Vec<Mic> {
+    let listed = command().args(["-sources", "pulse"]).output();
+    listed.map(|out| parse_mics(&String::from_utf8_lossy(&out.stdout))).unwrap_or_default()
+}
+
+/// Reads lines such as `* alsa_input.usb-yeti [Blue Yeti] (none)`, where the
+/// star marks the default.
+fn parse_mics(listed: &str) -> Vec<Mic> {
+    let mic = |line: &str| {
+        let (id, rest) = line.get(2..)?.split_once(" [")?;
+        let name = rest.rsplit_once(']')?.0;
+        // What a loudspeaker plays can be recorded like a microphone.
+        let speaker = id.ends_with(".monitor");
+        (!speaker).then(|| Mic { id: id.to_string(), name: name.to_string(), default: line.starts_with('*') })
+    };
+    listed.lines().filter_map(mic).collect()
+}
+
+/// The one that is recorded: the chosen one while it is plugged in, otherwise
+/// the one the desktop is set to.
+pub fn mic_in_use<'a>(mics: &'a [Mic], chosen: Option<&str>) -> Option<&'a Mic> {
+    mics.iter().find(|m| Some(m.id.as_str()) == chosen).or_else(|| mics.iter().find(|m| m.default))
+}
+
+static CHOSEN_MIC: Mutex<Option<String>> = Mutex::new(None);
+
+/// Everyone who opens the microphone from now on gets this one; with `None`,
+/// the one the desktop is set to.
+pub fn choose_mic(id: Option<&str>) {
+    *CHOSEN_MIC.lock() = id.map(str::to_string);
+}
+
+/// The chosen microphone, if it is plugged in.
+fn chosen_mic() -> Option<String> {
+    static SEEN: Mutex<Option<(Instant, Vec<Mic>)>> = Mutex::new(None);
+    let chosen = CHOSEN_MIC.lock().clone()?;
+    let mut seen = SEEN.lock();
+    // A recording and those who listen along ask one after the other.
+    if seen.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(2)) {
+        *seen = Some((Instant::now(), mics()));
+    }
+    seen.as_ref().is_some_and(|(_, mics)| mics.iter().any(|m| m.id == chosen)).then_some(chosen)
+}
+
 /// Input arguments that open the microphone. `HYPERGSR_MIC` names another
 /// PulseAudio source, or, for testing, a sound file: it plays as if it began
 /// when it was last written, so everyone who listens hears the same.
 pub fn mic_input() -> Vec<String> {
-    let source = std::env::var("HYPERGSR_MIC").unwrap_or_else(|_| "@DEFAULT_SOURCE@".to_string());
+    let source = std::env::var("HYPERGSR_MIC").ok().or_else(chosen_mic);
+    let source = source.unwrap_or_else(|| "@DEFAULT_SOURCE@".to_string());
     let began = std::fs::metadata(&source).ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok());
     let mut args: Vec<String> = match began {
         Some(began) => {
@@ -804,6 +859,23 @@ pub fn remux_to_mp4(input: &Path, output: &Path, audio_filter: Option<&str>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn microphones_are_told_from_loudspeakers() {
+        let listed = "Auto-detected sources for pulse:\n\
+            \x20 alsa_output.pci-0000_06_00.6.analog-stereo.monitor [Monitor of Built-in Audio] (none)\n\
+            * alsa_input.pci-0000_06_00.6.analog-stereo [Built-in Audio] (none)\n\
+            \x20 alsa_input.usb-yeti-00.analog-stereo [Blue Yeti [studio]] (audio)\n";
+        let mics = parse_mics(listed);
+        let names: Vec<_> = mics.iter().map(|m| (m.name.as_str(), m.default)).collect();
+        assert_eq!(names, [("Built-in Audio", true), ("Blue Yeti [studio]", false)]);
+
+        let used = |chosen| mic_in_use(&mics, chosen).map(|m| m.name.as_str());
+        assert_eq!(used(None), Some("Built-in Audio"));
+        assert_eq!(used(Some("alsa_input.usb-yeti-00.analog-stereo")), Some("Blue Yeti [studio]"));
+        assert_eq!(used(Some("alsa_input.unplugged")), Some("Built-in Audio"));
+        assert!(parse_mics("Auto-detected sources for pulse:\nCannot list sources: Connection refused\n").is_empty());
+    }
 
     #[test]
     fn a_torn_end_costs_only_the_last_fragment() {

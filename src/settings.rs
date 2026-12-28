@@ -298,6 +298,9 @@ pub struct RecorderSettings {
     /// Seconds counted down once the screen share is running, left out of
     /// the video; 0 starts at once.
     pub countdown_sec: u32,
+    /// The microphone, as the sound server calls it. The one the desktop is
+    /// set to if this is `None` or it is not plugged in.
+    pub mic: Option<String>,
     /// Filter background noise out of the microphone.
     pub clean_mic: bool,
     /// Record the webcam, and the side it sits on.
@@ -352,6 +355,7 @@ impl Default for RecorderSettings {
             background: BackgroundSettings::default(),
             save_dir: None,
             countdown_sec: 3,
+            mic: None,
             clean_mic: true,
             webcam: Webcam::Off,
             webcam_name: None,

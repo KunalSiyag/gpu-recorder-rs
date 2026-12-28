@@ -176,6 +176,11 @@ pub struct Live {
     pub access: Mutex<crate::agent::Access>,
 }
 
+/// Whether a recording has the microphone open.
+fn runs(phase: Phase) -> bool {
+    matches!(phase, Phase::Starting | Phase::Countdown | Phase::Recording | Phase::Paused)
+}
+
 /// Lines `from..=to` as people count them.
 fn line_numbers(tokens: &[Token]) -> Vec<usize> {
     let mut lines: Vec<usize> = tokens.iter().map(|t| t.line + 1).collect();
@@ -391,7 +396,7 @@ impl Live {
         }
 
         let prompter = *self.prompter.lock();
-        let running = matches!(phase, Phase::Starting | Phase::Countdown | Phase::Recording | Phase::Paused);
+        let running = runs(phase);
         let wanted = mic && running || prompter.rehearsing;
         let mut ears = self.ears.lock();
         if wanted && ears.is_none() {
@@ -434,6 +439,14 @@ impl Live {
         drop(watch);
         if let Some(layout) = begin_with {
             state.lock().begin_with(layout);
+        }
+    }
+
+    /// Another microphone was chosen: from the next tick on, listens to that
+    /// one. A recording keeps the one it began with.
+    pub fn listen_anew(&self, phase: Phase) {
+        if !runs(phase) {
+            self.ears.lock().take();
         }
     }
 
