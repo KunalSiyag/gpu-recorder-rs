@@ -119,7 +119,7 @@ there is zero theme flash.
 | `--fg` | `#171717` | `#fafafa` | Primary headings, high-emphasis values (Cloud White) |
 | `--fg-2` | `#404040` | `#d4d4d4` | Body prose, technical descriptions |
 | `--fg-3` | `#595959` | `#a1a1a1` | Navigation links, captions, secondary labels (Fog) |
-| `--fg-4` | `#707070` | `#808080` | Tertiary metadata, inactive icons, table `—` marks (Ash, ≥ 4.5:1) |
+| `--fg-4` | `#6e6e6e` | `#808080` | Tertiary metadata, inactive icons, table `—` marks (Ash, ≥ 4.5:1) |
 | `--primary` | `#171717` | `#e5e5e5` | Pale Conversion Button fill (Paper White in dark, near-black in light) |
 | `--on-primary` | `#ffffff` | `#171717` | Text and icon stroke on `--primary` |
 | `--accent` | `#297a3a` | `#3fb950` | Live status dots, verified `✓` marks, active spring telemetry |

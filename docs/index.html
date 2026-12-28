@@ -42,13 +42,16 @@
         "license": "https://opensource.org/licenses/MIT",
         "url": "https://kunalsiyag.github.io/gpu-recorder-rs/",
         "downloadUrl": "https://github.com/KunalSiyag/gpu-recorder-rs/releases/latest",
-        "softwareVersion": "1.2.0",
+        "softwareVersion": "1.3.0",
         "memoryRequirements": "56 MB RAM",
         "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
         "featureList": [
           "Rootless Wayland cursor tracking from the DRM hardware cursor plane",
           "Critically damped spring camera for cursor-following auto-zoom",
           "Custom zoom gesture and key combinations",
+          "Editor with cuts, camera layouts, and vertical, square, WebM and GIF export",
+          "Webcam beside the screen, with room blur and face framing",
+          "Teleprompter, retakes, and direction by an AI agent over MCP",
           "Wayland layer-shell (zwlr_layer_shell_v1) recording island",
           "Light and dark themes",
           "PipeWire portal capture with NVIDIA NVENC and AMD VAAPI encoding"
@@ -87,7 +90,7 @@
           {
             "@type": "Question",
             "name": "Which GPUs does HyperGSR support?",
-            "acceptedAnswer": { "@type": "Answer", "text": "NVIDIA GPUs through NVENC (H.264, HEVC, AV1) and AMD or Intel GPUs through VAAPI (H.264, HEVC), with a CPU x264 fallback." }
+            "acceptedAnswer": { "@type": "Answer", "text": "NVIDIA GPUs through NVENC and AMD or Intel GPUs through VAAPI, with a CPU x264 fallback. Recordings are H.264." }
           }
         ]
       }
@@ -124,7 +127,7 @@
       --fg: #171717;
       --fg-2: #404040;
       --fg-3: #595959;
-      --fg-4: #707070;
+      --fg-4: #6e6e6e;
       --primary: #171717;
       --primary-hover: #2b2b2b;
       --on-primary: #ffffff;
@@ -626,7 +629,7 @@
             <circle cx="12" cy="12" r="1.5" fill="currentColor" />
           </svg>
           HyperGSR
-          <span class="tag">v1.2.0</span>
+          <span class="tag">v1.3.0</span>
         </a>
         <div class="nav-links">
           <a href="#workbench">Workbench</a>
@@ -659,7 +662,7 @@
         <div>
           <a class="announce" href="https://github.com/KunalSiyag/gpu-recorder-rs/releases/latest" rel="noopener">
             <span class="dot" aria-hidden="true"></span>
-            <b>v1.2.0</b> <span class="announce-t">Now a desktop app: Flatpak bundle and app menu entry</span>
+            <b>v1.3.0</b> <span class="announce-t">New: an editor, your webcam, a teleprompter, and an AI agent that can direct you</span>
             <span class="arr" aria-hidden="true">→</span>
           </a>
           <h1 class="display">The camera follows your cursor. <em>On Wayland, in 56&nbsp;MB.</em></h1>
@@ -669,7 +672,7 @@
           <div class="cta-row">
             <a class="btn btn--primary" href="https://github.com/KunalSiyag/gpu-recorder-rs/releases/latest" rel="noopener">
               <svg aria-hidden="true"><use href="#i-download" /></svg>
-              Download v1.2.0
+              Download v1.3.0
             </a>
             <a class="btn btn--secondary" href="https://github.com/KunalSiyag/gpu-recorder-rs" rel="noopener">
               <svg aria-hidden="true"><use href="#i-star" /></svg>
@@ -821,16 +824,16 @@
           <div class="panel" id="panel-ui" role="tabpanel" aria-labelledby="tab-ui" hidden>
             <div class="shots">
               <picture>
-                <img id="studio-shot" src="island_dark_studio.png" data-dark="island_dark_studio.png" data-light="island_light_studio.png" width="453" height="664" alt="HyperGSR studio drawer open below the recording island, showing encoder, zoom, and combo settings." loading="lazy" decoding="async" />
+                <img id="studio-shot" src="island_dark_studio.png" data-dark="island_dark_studio.png" data-light="island_light_studio.png" width="522" height="724" alt="HyperGSR studio drawer open below the recording island: a live zoom preview, when the video zooms in, how close and how fast, and the trigger." loading="lazy" decoding="async" />
               </picture>
               <div>
                 <span class="eyebrow">GTK4 · zwlr_layer_shell_v1</span>
-                <h3 style="margin-top:12px">A recording island that stays out of the capture.</h3>
-                <p>The island is a layer-shell surface anchored to the top of the output, so it never steals focus and never shows up as a window. The screenshot follows this page&rsquo;s theme.</p>
+                <h3 style="margin-top:12px">A small recording island above your windows.</h3>
+                <p>The island is a layer-shell surface anchored to the top of the output, so it never shows up as a window. The screen-cast portal records it like anything else on screen; <em>Hide bar</em> takes it away while you record. The screenshot follows this page&rsquo;s theme.</p>
                 <ul>
-                  <li>Encoder and quality presets <code>NVENC · VAAPI</code></li>
-                  <li>Auto-zoom mode and target zoom <code>1.25–3.5×</code></li>
-                  <li>Custom zoom combo recorder <code>Record Combo…</code></li>
+                  <li>Source, sound, camera, and quality <code>Record</code></li>
+                  <li>Auto-zoom mode and target zoom <code>1.0–3.2×</code></li>
+                  <li>Zoom triggers of your own <code>shake, click, key</code></li>
                   <li>Light and dark themes <code>HYPERGSR_THEME</code></li>
                 </ul>
               </div>
@@ -851,7 +854,7 @@
             <span class="eyebrow"><span class="dot"></span>Measured</span>
             <h2 id="m-title">Small enough to leave running.</h2>
           </div>
-          <p>Numbers come from a 1080p60 recording on a hybrid AMD Radeon and NVIDIA RTX&nbsp;3050 laptop under COSMIC, with NVENC preset P4.</p>
+          <p>Numbers come from a 1080p60 recording, made before version 1.3.0, on a hybrid AMD Radeon and NVIDIA RTX&nbsp;3050 laptop under COSMIC, with NVENC preset P4.</p>
         </div>
         <div class="frame metrics">
           <span class="c tl"></span><span class="c tr"></span><span class="c bl"></span><span class="c br"></span>
@@ -860,7 +863,7 @@
           <div class="metric"><span class="eyebrow">Cursor source</span><div class="v">#92</div><p>DRM hardware cursor plane, read at 60&nbsp;Hz through <code class="mono">libdrm</code>.</p></div>
           <div class="metric"><span class="eyebrow">Camera solver</span><div class="v">240<small>Hz</small></div><p>Critically damped, so it settles without overshoot or wobble.</p></div>
         </div>
-        <p class="metrics-note">Your numbers will depend on GPU, compositor, and resolution. Run <code class="mono">gpu-recorder-rs --report</code> to see the encoders and cursor planes it finds.</p>
+        <p class="metrics-note">Your numbers will depend on GPU, compositor, and resolution. Run <code class="mono">gpu-recorder-rs --report</code> to see the GPUs, displays, and encoder it finds.</p>
       </div>
     </section>
 
@@ -914,7 +917,7 @@
             </div>
             <div class="mod-code">
               <div class="code">
-                <div class="code-head"><span>src/zoom_engine.rs</span><span>VirtualCamera::step()</span></div>
+                <div class="code-head"><span>src/zoom_engine.rs</span><span>ZoomEngine::step()</span></div>
 <pre><code><span class="k">let</span> k_zoom = cfg.spring_stiffness.clamp(<span class="n">20.0</span>, <span class="n">260.0</span>);
 <span class="k">let</span> c_zoom = <span class="n">2.0</span> * k_zoom.sqrt();
 <span class="k">let</span> k_pan  = (k_zoom * <span class="n">0.78</span>).clamp(<span class="n">18.0</span>, <span class="n">220.0</span>);
@@ -935,23 +938,20 @@ self.cam_x += self.vel_x * dt;
             <div class="mod-text">
               <span class="idx">03 / Capture</span>
               <h3>A small C helper for the portal, then the GPU encoder.</h3>
-              <p>The ScreenCast portal hands over a PipeWire stream. A standalone helper negotiates DMA-BUF or MemFd buffers and feeds them to FFmpeg with NVENC or VAAPI. The portal restore token is reused, so you pick a screen once.</p>
-              <div class="tags"><span class="tag">xdg-desktop-portal</span><span class="tag">PipeWire</span><span class="tag">h264_nvenc · p4</span></div>
+              <p>The ScreenCast portal hands over a PipeWire stream. A standalone helper converts each new picture to NV12 and hands it to FFmpeg with the moment it was made, so a busy computer cannot shift it. NVENC or VAAPI encodes. The portal restore token is reused, so you pick a screen once.</p>
+              <div class="tags"><span class="tag">xdg-desktop-portal</span><span class="tag">PipeWire</span><span class="tag">h264_nvenc</span></div>
               <a class="link-fwd" href="https://github.com/KunalSiyag/gpu-recorder-rs/blob/main/src/pw_portal_capture.c" rel="noopener">Inspect src/pw_portal_capture.c <span class="arr" aria-hidden="true">↗</span></a>
             </div>
             <div class="mod-code">
               <div class="code">
-                <div class="code-head"><span>src/pw_portal_capture.c</span><span>on_param_changed()</span></div>
-<pre><code>SPA_PARAM_BUFFERS_dataType,
-  SPA_POD_CHOICE_FLAGS_Int(
-    (<span class="n">1</span> &lt;&lt; SPA_DATA_MemFd) |
-    (<span class="n">1</span> &lt;&lt; SPA_DATA_MemPtr) |
-    (<span class="n">1</span> &lt;&lt; SPA_DATA_DmaBuf))
-
-<span class="cm">/* encoder pipe */</span>
-<span class="s">"-c:v h264_nvenc -preset p4 -tune hq"</span>
-<span class="s">" -rc vbr -cq 19 -b:v 0 -pix_fmt yuv420p"</span>
-<span class="s">" -movflags +faststart"</span></code></pre>
+                <div class="code-head"><span>src/pw_portal_capture.c</span><span>mkv_frame()</span></div>
+<pre><code><span class="cm">// What comes before a frame's pixels: a cluster of its own with its time.</span>
+<span class="k">static void</span> mkv_frame(Ebml *e, uint64_t us, size_t pixels) {
+    ebml_start(e, MKV_CLUSTER, <span class="n">17</span> + <span class="n">9</span> + <span class="n">4</span> + pixels);
+    ebml_uint(e, MKV_TIMESTAMP, us);
+    ebml_start(e, MKV_SIMPLE_BLOCK, <span class="n">4</span> + pixels);
+    ebml_be(e, <span class="n">0x81000080</span>, <span class="n">4</span>);
+}</code></pre>
               </div>
             </div>
           </div>
@@ -1036,7 +1036,7 @@ self.cam_x += self.vel_x * dt;
             <span class="eyebrow"><span class="dot"></span>Install</span>
             <h2 id="i-title">From clone to first recording in three commands.</h2>
           </div>
-          <p>The installer detects apt, dnf, or pacman, installs GTK4, gtk4-layer-shell, libdrm, PipeWire, and FFmpeg, then builds a release binary.</p>
+          <p>The installer detects apt, dnf, or pacman, installs GTK4, gtk4-layer-shell, libdrm, PipeWire, and FFmpeg, then builds a release binary. It needs Rust 1.92 or newer, from <a class="prose-link" href="https://rustup.rs" rel="noopener">rustup</a> if your distribution&rsquo;s is older.</p>
         </div>
         <div class="frame install">
           <span class="c tl"></span><span class="c tr"></span><span class="c bl"></span><span class="c br"></span>
@@ -1065,7 +1065,7 @@ HYPERGSR_THEME=light HYPERGSR_EXPANDED=1 \
           <div class="step">
             <span class="eyebrow">Step 03</span>
             <h3>Script it</h3>
-            <p>Every UI action is also a flag.</p>
+            <p>Common actions are also flags.</p>
             <div class="code"><div class="code-head"><span>shell</span></div>
 <pre><code><span class="cm"># 5-second recording with auto-zoom</span>
 gpu-recorder-rs --record-seconds 5
@@ -1082,7 +1082,7 @@ gpu-recorder-rs --report</code></pre></div>
         <div>
           <span class="eyebrow"><span class="dot"></span>Contribute</span>
           <h2 id="g-title">Pick an issue. Most are a single file.</h2>
-          <p>The codebase is about a dozen Rust modules and one C helper. Each issue below names the file to start in. <a class="prose-link" href="https://github.com/KunalSiyag/gpu-recorder-rs/blob/main/CONTRIBUTING.md" rel="noopener">CONTRIBUTING.md</a> covers setup and tests.</p>
+          <p>The codebase is small Rust modules and one C helper. Each issue below names the file to start in. <a class="prose-link" href="https://github.com/KunalSiyag/gpu-recorder-rs/blob/main/CONTRIBUTING.md" rel="noopener">CONTRIBUTING.md</a> covers setup and tests.</p>
           <div class="cta-row">
             <a class="btn btn--primary" href="https://github.com/KunalSiyag/gpu-recorder-rs/fork" rel="noopener">
               <svg aria-hidden="true"><use href="#i-fork" /></svg>
@@ -1097,7 +1097,7 @@ gpu-recorder-rs --report</code></pre></div>
           </div>
         </div>
         <div class="issues">
-          <div class="issues-head"><span class="eyebrow">Open issues</span><span class="tag">3 open</span></div>
+          <div class="issues-head"><span class="eyebrow">Open issues</span></div>
           <a class="issue" href="https://github.com/KunalSiyag/gpu-recorder-rs/issues/1" rel="noopener">
             <svg aria-hidden="true"><use href="#i-issue" /></svg>
             <div>
@@ -1115,15 +1115,6 @@ gpu-recorder-rs --report</code></pre></div>
               <div class="labels"><span class="tag">help wanted</span><span class="tag">src/encoder.rs</span></div>
             </div>
             <span class="no-n">#2 ↗</span>
-          </a>
-          <a class="issue" href="https://github.com/KunalSiyag/gpu-recorder-rs/issues/3" rel="noopener">
-            <svg aria-hidden="true"><use href="#i-issue" /></svg>
-            <div>
-              <b>Add wallpaper padding and a drop-shadow frame to exports</b>
-              <p>Inset the recording on a background with rounded corners and a soft shadow, as an export option.</p>
-              <div class="labels"><span class="tag">good first issue</span><span class="tag">src/encoder.rs</span></div>
-            </div>
-            <span class="no-n">#3 ↗</span>
           </a>
         </div>
       </div>
@@ -1150,11 +1141,11 @@ gpu-recorder-rs --report</code></pre></div>
           </details>
           <details>
             <summary>Which GPUs are supported?<svg aria-hidden="true"><use href="#i-plus" /></svg></summary>
-            <div>NVIDIA through NVENC (H.264, HEVC, AV1) and AMD or Intel through VAAPI (H.264, HEVC). If neither is available it falls back to x264 on the CPU. It is developed on a hybrid AMD Radeon and NVIDIA RTX&nbsp;3050 laptop.</div>
+            <div>NVIDIA through NVENC and AMD or Intel through VAAPI; recordings are H.264. If neither is available it falls back to x264 on the CPU. It is developed on a hybrid AMD Radeon and NVIDIA RTX&nbsp;3050 laptop.</div>
           </details>
           <details>
             <summary>Can I zoom by hand instead of automatically?<svg aria-hidden="true"><use href="#i-plus" /></svg></summary>
-            <div>Yes. Open the studio, choose <em>Record Combo…</em>, and press the mouse button, modifier-click, or key you want. Pick toggle lock, hold to zoom, or step through 1.8× and 2.5×. The scroll wheel adjusts zoom while locked.</div>
+            <div>Yes. Open the studio and its <em>Zoom</em> page, and choose a shake of the pointer, a mouse button, or, on X11, a key. It can stay zoomed in until you repeat it, only while you hold it, or go in two steps, 1.8× and 2.5×. Scroll over the zoom readout on the bar for any depth.</div>
           </details>
           <details>
             <summary>How is this related to gpu-screen-recorder?<svg aria-hidden="true"><use href="#i-plus" /></svg></summary>
@@ -1207,7 +1198,7 @@ gpu-recorder-rs --report</code></pre></div>
       </div>
       <div class="foot-bottom">
         <span>&copy; 2026 Kunal Siyag</span>
-        <span class="mono">v1.2.0 · MIT</span>
+        <span class="mono">v1.3.0 · MIT</span>
       </div>
     </div>
   </footer>
@@ -1300,7 +1291,7 @@ gpu-recorder-rs --report</code></pre></div>
       });
     });
 
-    /* Spring camera: mirrors VirtualCamera::step() in src/zoom_engine.rs */
+    /* Spring camera: mirrors ZoomEngine::step() in src/zoom_engine.rs */
     var stageIn = document.getElementById('stage-in');
     var stageOut = document.getElementById('stage-out');
     var src = document.getElementById('scene-src');
