@@ -2,12 +2,17 @@
 //! quality) and how to present it (background, padding, shadow).
 
 use crate::backgrounds::{swatch_colors, PRESETS};
-use crate::gui::{draw_rounded_rect, icon_button, set_active_segment, set_btn_text};
-use crate::settings::{AudioMode, BackgroundKind, CaptureSource, Quality, RecorderSettings, Webcam};
+use crate::gui::{draw_rounded_rect, icon_button, set_active_segment, set_btn_text, set_name, set_pressed};
+use crate::settings::{
+    AgentAccess, AudioMode, BackgroundKind, CameraLayout, CaptureSource, Quality, RecorderSettings, RoomBlur, Webcam,
+};
+use crate::speech::Pace;
 use crate::state::SharedStudioState;
 use gtk4::prelude::*;
-use gtk4::{Align, Box as GtkBox, Button, CssProvider, DrawingArea, Label, Orientation};
+use gtk4::{Align, Box as GtkBox, Button, CssProvider, DrawingArea, EventControllerMotion, Label, Orientation};
+use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Once;
 
 const PANEL_CSS: &str = r#"
 button.swatch {
@@ -30,19 +35,26 @@ button.swatch-active { border-color: #f4f4f5; }
 /// Size of the "Large" cursor relative to the desktop's.
 const CURSOR_LARGE: f32 = 1.6;
 
+pub(crate) const CLICKS_NEED_INPUT: &str = "On Wayland, clicks are only seen when you may read /dev/input: add \
+     yourself to the input group (sudo usermod -aG input $USER) and log in again";
+
 fn load_css() {
-    let provider = CssProvider::new();
-    provider.load_from_data(PANEL_CSS);
-    if let Some(display) = gdk4::Display::default() {
-        gtk4::style_context_add_provider_for_display(
-            &display,
-            &provider,
-            gtk4::STYLE_PROVIDER_PRIORITY_USER + 1,
-        );
-    }
+    // The panel is built anew when an agent changes something.
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let provider = CssProvider::new();
+        provider.load_from_data(PANEL_CSS);
+        if let Some(display) = gdk4::Display::default() {
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk4::STYLE_PROVIDER_PRIORITY_USER + 1,
+            );
+        }
+    });
 }
 
-fn caption(text: &str) -> Label {
+pub(crate) fn caption(text: &str) -> Label {
     let label = Label::new(Some(text));
     label.add_css_class("section-cap");
     label.set_halign(Align::Start);
@@ -52,7 +64,7 @@ fn caption(text: &str) -> Label {
 /// A segmented control; `on_pick` runs with the chosen index. A label of
 /// the form `"icon:Text"` gets that icon.
 pub(crate) fn segments(labels: &[&str], active: usize, on_pick: impl Fn(usize) + 'static) -> (GtkBox, Vec<Button>) {
-    let track = GtkBox::new(Orientation::Horizontal, 3);
+    let track = GtkBox::builder().spacing(3).accessible_role(gtk4::AccessibleRole::Group).build();
     track.add_css_class("seg-track");
     let buttons: Vec<Button> = labels
         .iter()
@@ -79,13 +91,60 @@ pub(crate) fn segments(labels: &[&str], active: usize, on_pick: impl Fn(usize) +
     (track, buttons)
 }
 
-fn update(state: &SharedStudioState, change: impl FnOnce(&mut RecorderSettings)) {
+pub(crate) fn update(state: &SharedStudioState, change: impl FnOnce(&mut RecorderSettings)) {
     let mut g = state.lock();
+    let zoom = g.settings.zoom_config();
     change(&mut g.settings);
+    if g.settings.zoom_config() != zoom {
+        g.zoom_cfg = g.settings.zoom_config();
+    }
     g.auto_apply_zoom_on_stop = g.settings.auto_zoom;
     g.record_audio = g.settings.audio != AudioMode::Off;
     g.target_fps = g.settings.fps;
     g.settings.save();
+}
+
+/// What can become of the room behind the speaker.
+pub(crate) const ROOMS: [RoomBlur; 3] = [RoomBlur::Off, RoomBlur::Soft, RoomBlur::Strong];
+
+/// Asks the chosen camera what it can do, so that Record does not have to.
+fn warm_up_camera(state: &SharedStudioState) {
+    let chosen = state.lock().settings.webcam_name.clone();
+    std::thread::spawn(move || crate::webcam::warm_up(chosen.as_deref()));
+}
+
+/// A switch for one setting. `said` confirms it in the footer, off and on.
+fn switch(
+    state: &SharedStudioState,
+    footer: &Label,
+    name: &'static str,
+    setting: fn(&mut RecorderSettings) -> &mut bool,
+    said: [String; 2],
+) -> Button {
+    let button = Button::new();
+    show_switch(&button, name, *setting(&mut state.lock().settings));
+    let (st, footer) = (state.clone(), footer.clone());
+    button.connect_clicked(move |button| {
+        let mut on = false;
+        update(&st, |s| {
+            let value = setting(s);
+            *value = !*value;
+            on = *value;
+        });
+        show_switch(button, name, on);
+        footer.set_text(&said[usize::from(on)]);
+    });
+    button
+}
+
+pub(crate) fn show_switch(button: &Button, name: &str, on: bool) {
+    let (dot, old, new) =
+        if on { ("●", "toggle-chip", "toggle-chip-on") } else { ("○", "toggle-chip-on", "toggle-chip") };
+    button.set_label(&format!("{dot} {name}"));
+    button.remove_css_class(old);
+    button.add_css_class(new);
+    set_name(button, name);
+    set_pressed(button, on);
 }
 
 fn source_hint(settings: &RecorderSettings) -> String {
@@ -95,7 +154,7 @@ fn source_hint(settings: &RecorderSettings) -> String {
         (CaptureSource::Window, _) if settings.show_cursor && crate::encoder::portal_cursor_metadata() => {
             "Records one window".to_string()
         }
-        (CaptureSource::Window, _) => "Records one window (auto-zoom off)".to_string(),
+        (CaptureSource::Window, _) => "Records one window, without zoom".to_string(),
         (CaptureSource::Region, Some(r)) => format!(
             "Area {:.0}% × {:.0}% at ({:.0}%, {:.0}%)",
             r.w * 100.0,
@@ -107,7 +166,7 @@ fn source_hint(settings: &RecorderSettings) -> String {
     }
 }
 
-fn swatch(draw: impl Fn(&gtk4::cairo::Context, f64, f64) + 'static) -> Button {
+pub(crate) fn swatch(name: &str, draw: impl Fn(&gtk4::cairo::Context, f64, f64) + 'static) -> Button {
     let area = DrawingArea::new();
     area.set_content_width(32);
     area.set_content_height(22);
@@ -119,16 +178,19 @@ fn swatch(draw: impl Fn(&gtk4::cairo::Context, f64, f64) + 'static) -> Button {
     let b = Button::new();
     b.set_child(Some(&area));
     b.add_css_class("swatch");
+    b.set_tooltip_text(Some(name));
+    set_name(&b, name);
     b
 }
 
-fn set_active_swatch(buttons: &[Button], active: Option<usize>) {
+pub(crate) fn set_active_swatch(buttons: &[Button], active: Option<usize>) {
     for (i, b) in buttons.iter().enumerate() {
         if Some(i) == active {
             b.add_css_class("swatch-active");
         } else {
             b.remove_css_class("swatch-active");
         }
+        set_pressed(b, Some(i) == active);
     }
 }
 
@@ -150,7 +212,9 @@ fn check_writable(dir: &std::path::Path) -> std::io::Result<()> {
 }
 
 /// Copies a user-picked image into the config directory, so the background
-/// survives the file being moved or a portal document grant expiring.
+/// survives the file being moved or a portal document grant expiring. Each
+/// picture has a name of its own: the last recordings may be edited again, and
+/// still need theirs.
 fn adopt_background_image(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
     let ext = path
         .extension()
@@ -160,8 +224,20 @@ fn adopt_background_image(path: &std::path::Path) -> std::io::Result<std::path::
         .unwrap_or_else(|| "png".to_string());
     let dir = crate::bundled::config_dir();
     std::fs::create_dir_all(&dir)?;
-    let dest = dir.join(format!("background.{ext}"));
-    std::fs::copy(path, &dest)?;
+    let picture = std::fs::read(path)?;
+    let mut name = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(&picture, &mut name);
+    let dest = dir.join(format!("background-{:016x}.{ext}", std::hash::Hasher::finish(&name)));
+    std::fs::write(&dest, picture)?;
+    let mut all: Vec<_> = std::fs::read_dir(&dir)?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("background-"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    all.sort();
+    for (_, old) in all.iter().rev().skip(10) {
+        let _ = std::fs::remove_file(old);
+    }
     Ok(dest)
 }
 
@@ -194,20 +270,21 @@ pub fn build(state: &SharedStudioState, footer: &Label) -> GtkBox {
         CaptureSource::Region => 2,
     };
     let (source_track, source_btns) = segments(&["screen:Screen", "window:Window", "area:Area"], source_idx, |_| {});
+    set_name(&source_track, "What to record");
     rec_card.append(&source_track);
     let source_row = GtkBox::new(Orientation::Horizontal, 6);
     source_row.append(&hint);
     source_row.append(&repick);
     rec_card.append(&source_row);
 
-    // Asks for an area; on cancel, falls back to the previous source.
-    let pick_region: Rc<dyn Fn()> = {
+    // Asks for an area; on cancel, falls back to the source from before.
+    let pick_region: Rc<dyn Fn(CaptureSource)> = {
         let st = state.clone();
         let hint = hint.clone();
         let footer = footer.clone();
         let btns = source_btns.clone();
         let anchor = rec_card.clone();
-        Rc::new(move || {
+        Rc::new(move |before| {
             let Some(app) = anchor
                 .root()
                 .and_then(|r| r.downcast::<gtk4::Window>().ok())
@@ -232,7 +309,7 @@ pub fn build(state: &SharedStudioState, footer: &Label) -> GtkBox {
                 }
                 let s = st.lock().settings.clone();
                 if s.source == CaptureSource::Region && s.region.is_none() {
-                    update(&st, |s| s.source = CaptureSource::Screen);
+                    update(&st, |s| s.source = before);
                 }
                 let s = st.lock().settings.clone();
                 set_active_segment(
@@ -255,11 +332,14 @@ pub fn build(state: &SharedStudioState, footer: &Label) -> GtkBox {
         let pick_region = pick_region.clone();
         btn.connect_clicked(move |_| {
             let source = [CaptureSource::Screen, CaptureSource::Window, CaptureSource::Region][idx];
-            let had_region = st.lock().settings.region.is_some();
+            let (before, had_region) = {
+                let s = &st.lock().settings;
+                (s.source, s.region.is_some())
+            };
             update(&st, |s| s.source = source);
             hint.set_text(&source_hint(&st.lock().settings));
             match source {
-                CaptureSource::Region if !had_region => pick_region(),
+                CaptureSource::Region if !had_region => pick_region(before),
                 CaptureSource::Region => footer.set_text("✓ Recording the selected area"),
                 CaptureSource::Window => footer.set_text("✓ The first window recording asks which window"),
                 CaptureSource::Screen => footer.set_text("✓ Recording a whole screen"),
@@ -272,7 +352,7 @@ pub fn build(state: &SharedStudioState, footer: &Label) -> GtkBox {
         repick.connect_clicked(move |_| {
             let source = st.lock().settings.source;
             if source == CaptureSource::Region {
-                pick_region();
+                pick_region(source);
                 return;
             }
             st.lock().repick_source = true;
@@ -290,7 +370,7 @@ pub fn build(state: &SharedStudioState, footer: &Label) -> GtkBox {
         AudioMode::Both => 3,
     };
     let audio_row = GtkBox::new(Orientation::Horizontal, 6);
-    let (audio_track, _) = {
+    let (audio_track, audio_btns) = {
         let st = state.clone();
         let footer = footer.clone();
         segments(&["audio-off:Off", "audio-system:System", "audio-mic:Mic", "audio-both:Both"], audio_idx, move |i| {
@@ -307,29 +387,12 @@ pub fn build(state: &SharedStudioState, footer: &Label) -> GtkBox {
         })
     };
     audio_track.set_hexpand(true);
+    set_name(&audio_track, "Sound");
     audio_row.append(&audio_track);
-    let clean_label = |on: bool| if on { "● Clean" } else { "○ Clean" };
-    let clean_btn = Button::with_label(clean_label(settings.clean_mic));
-    clean_btn.add_css_class(if settings.clean_mic { "toggle-chip-on" } else { "toggle-chip" });
-    clean_btn.set_tooltip_text(Some(
-        "Noise reduction for the microphone: removes fan noise, hum, and hiss, and low rumble",
-    ));
-    {
-        let st = state.clone();
-        let footer = footer.clone();
-        clean_btn.connect_clicked(move |btn| {
-            update(&st, |s| s.clean_mic = !s.clean_mic);
-            let on = st.lock().settings.clean_mic;
-            set_btn_text(btn, clean_label(on));
-            btn.remove_css_class(if on { "toggle-chip" } else { "toggle-chip-on" });
-            btn.add_css_class(if on { "toggle-chip-on" } else { "toggle-chip" });
-            footer.set_text(if on {
-                "✓ Microphone noise reduction on"
-            } else {
-                "○ The microphone is recorded as is"
-            });
-        });
-    }
+    let clean_btn = switch(state, footer, "Clean", |s| &mut s.clean_mic, [
+        "○ The microphone is recorded as is".to_string(),
+        "✓ Microphone noise reduction on".to_string(),
+    ]);
     audio_row.append(&clean_btn);
     rec_card.append(&audio_row);
 
@@ -352,6 +415,8 @@ pub fn build(state: &SharedStudioState, footer: &Label) -> GtkBox {
             footer.set_text(if i == 0 { "✓ Compact files" } else { "✓ High quality" });
         })
     };
+    set_name(&fps_track, "Frame rate");
+    set_name(&q_track, "Quality");
     fps_track.set_hexpand(true);
     q_track.set_hexpand(true);
     quality_row.append(&fps_track);
@@ -385,47 +450,31 @@ pub fn build(state: &SharedStudioState, footer: &Label) -> GtkBox {
         })
     };
     cursor_track.set_hexpand(true);
+    set_name(&cursor_track, "Cursor");
     cursor_track.set_tooltip_text(Some(
         "When your desktop supports it, the cursor is recorded separately and drawn \
          back on a smoothed path, so it glides instead of jittering",
     ));
     cursor_row.append(&cursor_track);
-    let ripple_label = |on: bool| if on { "● Clicks" } else { "○ Clicks" };
-    let ripple_btn = Button::with_label(ripple_label(settings.click_ripples));
-    ripple_btn.add_css_class(if settings.click_ripples { "toggle-chip-on" } else { "toggle-chip" });
-    let clicks_seen = state.lock().cursor_tracker.reads_mouse_buttons();
-    ripple_btn.set_tooltip_text(Some(if clicks_seen {
-        "Shows a ripple where you click"
+    let clicks_seen = state.lock().cursor_tracker.sees_clicks();
+    let ripple_btn = switch(state, footer, "Clicks", |s| &mut s.click_ripples, [
+        "○ No click ripples".to_string(),
+        "✓ Clicks show a ripple".to_string(),
+    ]);
+    let ripples = "Shows a ripple where you click";
+    if clicks_seen {
+        ripple_btn.set_tooltip_text(Some(ripples));
     } else {
-        "Shows a ripple where you click. On Wayland, clicks are only seen when you may read \
-         /dev/input: add yourself to the input group (sudo usermod -aG input $USER) and log in again"
-    }));
-    {
-        let st = state.clone();
-        let footer = footer.clone();
-        ripple_btn.connect_clicked(move |btn| {
-            update(&st, |s| s.click_ripples = !s.click_ripples);
-            let (on, seen) = {
-                let g = st.lock();
-                (g.settings.click_ripples, g.cursor_tracker.reads_mouse_buttons())
-            };
-            set_btn_text(btn, ripple_label(on));
-            btn.remove_css_class(if on { "toggle-chip" } else { "toggle-chip-on" });
-            btn.add_css_class(if on { "toggle-chip-on" } else { "toggle-chip" });
-            footer.set_text(match (on, seen) {
-                (false, _) => "○ No click ripples",
-                (true, true) => "✓ Clicks show a ripple",
-                (true, false) => "✓ Click ripples on; join the input group so Wayland clicks are seen",
-            });
-        });
+        show_switch(&ripple_btn, "Clicks", false);
+        ripple_btn.set_sensitive(false);
+        ripple_btn.set_tooltip_text(Some(&format!("{ripples}. {CLICKS_NEED_INPUT}")));
     }
     cursor_row.append(&ripple_btn);
     rec_card.append(&cursor_row);
 
-    // The webcam, recorded beside the screen and drawn as a bubble.
+    // The webcam, recorded beside the screen and drawn as its layout says.
     let webcam_row = GtkBox::new(Orientation::Horizontal, 6);
     webcam_row.append(&crate::gui::icon("webcam", 14));
-    let camera = crate::webcam::default_device();
     let webcam_idx = match settings.webcam {
         Webcam::Off => 0,
         Webcam::Left => 1,
@@ -434,29 +483,284 @@ pub fn build(state: &SharedStudioState, footer: &Label) -> GtkBox {
     let (webcam_track, _) = {
         let st = state.clone();
         let footer = footer.clone();
-        segments(&["No webcam", "Bottom left", "Bottom right"], webcam_idx, move |i| {
+        segments(&["No webcam", "Left", "Right"], webcam_idx, move |i| {
             let corner = [Webcam::Off, Webcam::Left, Webcam::Right][i];
             update(&st, |s| s.webcam = corner);
+            // A camera takes a moment to say what it can do, and the bar would
+            // stand still for it when Record is pressed. Ask now.
+            if corner != Webcam::Off {
+                warm_up_camera(&st);
+            }
             footer.set_text(if corner == Webcam::Off {
                 "○ No webcam"
             } else {
-                "✓ Your webcam appears as a round bubble in the saved video"
+                "✓ Your camera is recorded too; choose its layout below"
             });
         })
     };
     webcam_track.set_hexpand(true);
-    match &camera {
-        Some(cam) => webcam_track.set_tooltip_text(Some(&format!(
-            "Records {} beside the screen and places it as a round bubble when saving",
-            cam.name
-        ))),
-        None => {
-            webcam_track.set_sensitive(false);
-            webcam_track.set_tooltip_text(Some("No webcam found"));
-        }
-    }
+    set_name(&webcam_track, "Webcam");
     webcam_row.append(&webcam_track);
     rec_card.append(&webcam_row);
+
+    // Only there with several cameras to choose from.
+    let which_row = GtkBox::new(Orientation::Horizontal, 6);
+    which_row.append(&crate::gui::icon("choose", 14));
+    let which_lbl = Label::new(None);
+    which_lbl.add_css_class("panel-hint");
+    which_lbl.set_hexpand(true);
+    which_lbl.set_halign(Align::Start);
+    which_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    which_row.append(&which_lbl);
+    let other_btn = Button::with_label("Other camera");
+    other_btn.add_css_class("action-chip");
+    which_row.append(&other_btn);
+    rec_card.append(&which_row);
+
+    // The layout a recording starts with; it can change while recording and
+    // afterwards in the editor.
+    let layout_row = GtkBox::new(Orientation::Horizontal, 6);
+    layout_row.append(&crate::gui::icon("wide", 14));
+    const LAYOUTS: [CameraLayout; 4] =
+        [CameraLayout::Bubble, CameraLayout::Card, CameraLayout::Split, CameraLayout::Full];
+    let (layout_track, _) = {
+        let st = state.clone();
+        let footer = footer.clone();
+        let active = LAYOUTS.iter().position(|&l| l == settings.camera_layout).unwrap_or(0);
+        segments(&LAYOUTS.map(CameraLayout::label), active, move |i| {
+            update(&st, |s| s.camera_layout = LAYOUTS[i]);
+            let has_camera = st.lock().settings.webcam != Webcam::Off;
+            footer.set_text(match (has_camera, LAYOUTS[i]) {
+                (false, _) => "Turn the webcam on above to use this layout",
+                (_, CameraLayout::Card) => "✓ Starts with your camera on a card in the corner",
+                (_, CameraLayout::Split) => "✓ Starts with screen and camera side by side",
+                (_, CameraLayout::Full) => "✓ Starts with only your camera",
+                _ => "✓ Starts with your camera in a round bubble",
+            });
+        })
+    };
+    layout_track.set_hexpand(true);
+    set_name(&layout_track, "Camera layout");
+    layout_track.set_tooltip_text(Some(&format!(
+        "How the video starts. While recording, switch layouts on the bar, or press {} to fill the \
+         video with your camera and back",
+        crate::shortcuts::CAMERA_LABEL
+    )));
+    layout_row.append(&layout_track);
+    rec_card.append(&layout_row);
+
+    // What becomes of the camera's picture when a recording is saved.
+    let room_row = GtkBox::new(Orientation::Horizontal, 6);
+    room_row.append(&crate::gui::icon("person", 14));
+    let (room_track, _) = {
+        let st = state.clone();
+        let footer = footer.clone();
+        let active = ROOMS.iter().position(|&r| r == settings.room_blur).unwrap_or(0);
+        segments(&["No blur", "Soft blur", "Strong blur"], active, move |i| {
+            update(&st, |s| s.room_blur = ROOMS[i]);
+            footer.set_text(match ROOMS[i] {
+                RoomBlur::Off => "○ The room behind you stays as it is",
+                RoomBlur::Soft => "✓ The room behind you is saved a little out of focus",
+                RoomBlur::Strong => "✓ The room behind you is saved out of focus",
+            });
+        })
+    };
+    room_track.set_hexpand(true);
+    set_name(&room_track, "Room behind you");
+    room_track.set_tooltip_text(Some(
+        "Blurs what is behind you when a recording is saved, on this computer. It is made for one person: others beside \
+         you may be blurred too. Check camera shows how it looks, and the editor can change it afterwards",
+    ));
+    room_row.append(&room_track);
+    let follow_btn = switch(state, footer, "Follow face", |s| &mut s.follow_face, [
+        "○ The camera's picture stays as it was recorded".to_string(),
+        "✓ Keeps your face in the right place, and moves along when you do".to_string(),
+    ]);
+    follow_btn.set_tooltip_text(Some(
+        "Crops the camera's picture around your face, the way a calm camera operator would: still while you talk, and a \
+         slow move when you sit elsewhere",
+    ));
+    room_row.append(&follow_btn);
+    rec_card.append(&room_row);
+
+    // Before you record: how you look and sound, and what you will say.
+    let ready_row = GtkBox::new(Orientation::Horizontal, 6);
+    ready_row.append(&crate::gui::icon("check", 14));
+    let action = |label: &str, tip: &str, name: &'static str| {
+        let b = Button::with_label(label);
+        b.add_css_class("action-chip");
+        b.set_hexpand(true);
+        b.set_tooltip_text(Some(tip));
+        b.connect_clicked(move |b| {
+            let app = b.root().and_downcast::<gtk4::Window>().and_then(|w| w.application());
+            if let Some(app) = app {
+                gtk4::prelude::ActionGroupExt::activate_action(&app, name, None);
+            }
+        });
+        b
+    };
+    let check_btn = action("Check camera", "See your picture and hear about light, frame rate, and voice level", "camera-check");
+    // A camera can be plugged in at any time. Looks again when this page is
+    // opened or pointed at, which reads a few names in /sys and no more.
+    let look_for_camera = {
+        let needing: [gtk4::Widget; 4] = [
+            layout_track.clone().upcast(),
+            room_track.clone().upcast(),
+            follow_btn.clone().upcast(),
+            check_btn.clone().upcast(),
+        ];
+        let (st, webcam, row, lbl) = (state.clone(), webcam_track.clone(), which_row.clone(), which_lbl.clone());
+        let shown = RefCell::new(None);
+        move || {
+            let chosen = st.lock().settings.webcam_name.clone();
+            let camera = crate::webcam::device(chosen.as_deref()).map(|c| c.name);
+            let now = Some((camera.clone(), crate::webcam::devices().len()));
+            if *shown.borrow() == now {
+                return;
+            }
+            for widget in needing.iter().chain([webcam.upcast_ref()]) {
+                widget.set_sensitive(camera.is_some());
+            }
+            webcam.set_tooltip_text(Some(&match &camera {
+                Some(name) => format!("Records {name} beside the screen, on the side you choose"),
+                None => "No webcam found. Plug one in to choose it here".to_string(),
+            }));
+            row.set_visible(now.as_ref().is_some_and(|n| n.1 > 1));
+            lbl.set_text(&camera.map(|name| format!("Camera  {name}")).unwrap_or_default());
+            shown.replace(now);
+        }
+    };
+    look_for_camera();
+    let look_for_camera = Rc::new(look_for_camera);
+    other_btn.connect_clicked({
+        let (st, footer, look) = (state.clone(), footer.clone(), look_for_camera.clone());
+        move |_| {
+            let chosen = st.lock().settings.webcam_name.clone();
+            let now = crate::webcam::device(chosen.as_deref()).map(|c| c.name);
+            let names: Vec<String> = crate::webcam::devices().into_iter().map(|c| c.name).collect();
+            let i = names.iter().position(|n| Some(n) == now.as_ref()).map_or(0, |i| i + 1);
+            let Some(next) = names.get(i % names.len().max(1)).cloned() else { return };
+            footer.set_text(&format!("✓ Records {next}"));
+            update(&st, |s| s.webcam_name = Some(next));
+            warm_up_camera(&st);
+            look();
+        }
+    });
+    column.connect_map({
+        let look = look_for_camera.clone();
+        move |_| look()
+    });
+    let pointed_at = EventControllerMotion::new();
+    pointed_at.connect_enter(move |_, _, _| look_for_camera());
+    column.add_controller(pointed_at);
+    ready_row.append(&check_btn);
+    ready_row.append(&action(
+        "Teleprompter",
+        "Your script right under the camera, scrolling as you speak. It is on your screen, so it shows \
+         in a whole-screen recording unless the camera fills the video; record a window to keep it out",
+        "prompter",
+    ));
+    let voice_btn = switch(state, footer, "Level voice", |s| &mut s.level_voice, [
+        "○ Sound is saved as recorded".to_string(),
+        "✓ Your voice is saved at an even, clear loudness".to_string(),
+    ]);
+    ready_row.append(&voice_btn);
+    rec_card.append(&ready_row);
+
+    // Silences, shortened when a recording is saved.
+    let pause_row = GtkBox::new(Orientation::Horizontal, 6);
+    pause_row.append(&crate::gui::icon("trim", 14));
+    let paces = [Pace::Off, Pace::Natural, Pace::Tight];
+    let (pause_track, _) = {
+        let st = state.clone();
+        let footer = footer.clone();
+        let active = paces.iter().position(|p| *p == settings.cut_pauses).unwrap_or(0);
+        segments(&["Keep pauses", "Shorten", "Tight"], active, move |i| {
+            update(&st, |s| s.cut_pauses = paces[i]);
+            let has_mic = st.lock().settings.audio.records_microphone();
+            footer.set_text(match (i, has_mic) {
+                (0, _) => "○ Pauses stay as they were",
+                (_, false) => "Record the microphone to have pauses shortened",
+                (1, _) => "✓ Long pauses are shortened to half a second when saving",
+                _ => "✓ Pauses are shortened to a breath when saving",
+            });
+        })
+    };
+    pause_track.set_hexpand(true);
+    set_name(&pause_track, "Pauses between words");
+    // What works on the voice waits for a microphone.
+    let show_voice = {
+        let (st, clean, level, pauses) = (state.clone(), clean_btn.clone(), voice_btn.clone(), pause_track.clone());
+        move || {
+            let s = st.lock().settings.clone();
+            let mic = s.audio.records_microphone();
+            show_switch(&clean, "Clean", mic && s.clean_mic);
+            show_switch(&level, "Level voice", mic && s.level_voice);
+            for (widget, tip) in [
+                (clean.upcast_ref::<gtk4::Widget>(), "Noise reduction for the microphone: removes fan noise, hum, and hiss, and low rumble"),
+                (level.upcast_ref(), "Brings recordings with a microphone to the loudness video sites use, when saving"),
+                (
+                    pauses.upcast_ref(),
+                    "Shortens silences between your words when a recording is saved. The original is kept for a \
+                     while, so an edit can bring them back",
+                ),
+            ] {
+                widget.set_sensitive(mic);
+                widget.set_tooltip_text(Some(if mic { tip } else { "Only for recordings with a microphone" }));
+            }
+        }
+    };
+    show_voice();
+    let show_voice = Rc::new(show_voice);
+    for button in &audio_btns {
+        let show_voice = show_voice.clone();
+        button.connect_clicked(move |_| show_voice());
+    }
+    pause_row.append(&pause_track);
+    rec_card.append(&pause_row);
+
+    // An AI agent that helps with recording; see `agent`.
+    let agent_row = GtkBox::new(Orientation::Horizontal, 6);
+    agent_row.append(&crate::gui::icon("agent", 14));
+    let choices = [AgentAccess::Off, AgentAccess::Ask, AgentAccess::Always];
+    let (agent_track, _) = {
+        let st = state.clone();
+        let footer = footer.clone();
+        let active = choices.iter().position(|a| *a == settings.agent_access).unwrap_or(1);
+        segments(&["No AI agent", "Ask first", "Always"], active, move |i| {
+            update(&st, |s| s.agent_access = choices[i]);
+            // What was answered before no longer counts.
+            let live = st.lock().live.clone();
+            live.access.lock().forget();
+            footer.set_text(match i {
+                0 => "○ AI agents cannot use HyperGSR",
+                1 => "✓ An AI agent that wants to help has to ask you first",
+                _ => "✓ AI agents on this computer may help you record",
+            });
+        })
+    };
+    agent_track.set_hexpand(true);
+    set_name(&agent_track, "AI agent");
+    agent_track.set_tooltip_text(Some(
+        "Lets an AI agent such as Claude Code direct your recording: it runs the teleprompter, watches and listens \
+         along, asks for a line again when one went wrong, and makes the edit",
+    ));
+    agent_row.append(&agent_track);
+    let connect_btn = Button::with_label("Copy setup");
+    connect_btn.add_css_class("action-chip");
+    connect_btn.set_tooltip_text(Some(&format!(
+        "Copies the command that connects Claude Code. Other agents: add the MCP server that this runs.\n{}",
+        crate::shortcuts::mcp_command()
+    )));
+    {
+        let footer = footer.clone();
+        connect_btn.connect_clicked(move |btn| {
+            btn.clipboard().set_text(&crate::shortcuts::mcp_command());
+            footer.set_text("✓ Copied. Paste it in a terminal once, then ask Claude Code to direct your recording");
+        });
+    }
+    agent_row.append(&connect_btn);
+    rec_card.append(&agent_row);
 
     // Instant replay keeps the last seconds on disk, ready to save.
     let replay_row = GtkBox::new(Orientation::Horizontal, 6);
@@ -480,6 +784,7 @@ pub fn build(state: &SharedStudioState, footer: &Label) -> GtkBox {
         })
     };
     replay_track.set_hexpand(true);
+    set_name(&replay_track, "Instant replay");
     replay_track.set_tooltip_text(Some(
         "Instant replay records continuously into a small buffer; Save clip writes the last \
          seconds to a video, as captured",
@@ -509,37 +814,23 @@ pub fn build(state: &SharedStudioState, footer: &Label) -> GtkBox {
         })
     };
     countdown_track.set_hexpand(true);
-    countdown_track.set_tooltip_text(Some("Counts down on the island once the screen share is running"));
+    set_name(&countdown_track, "Countdown");
+    countdown_track.set_tooltip_text(Some("Counts down on the bar once the screen share is running"));
     countdown_row.append(&countdown_track);
-    let hide_label = |on: bool| if on { "● Hide bar" } else { "○ Hide bar" };
-    let hide_btn = Button::with_label(hide_label(settings.hide_while_recording));
-    hide_btn.add_css_class(if settings.hide_while_recording { "toggle-chip-on" } else { "toggle-chip" });
+    let hide_btn = switch(state, footer, "Hide bar", |s| &mut s.hide_while_recording, [
+        "○ The bar stays on screen while recording".to_string(),
+        format!(
+            "✓ The bar hides while recording; {} stops, {} pauses",
+            crate::shortcuts::DEFAULT_LABEL,
+            crate::shortcuts::PAUSE_LABEL
+        ),
+    ]);
     hide_btn.set_tooltip_text(Some(&format!(
         "Hides this bar while recording so it is not in the video. {} stops and {} pauses \
          (the bar comes back while paused), or use the notification's buttons",
         crate::shortcuts::DEFAULT_LABEL,
         crate::shortcuts::PAUSE_LABEL
     )));
-    {
-        let st = state.clone();
-        let footer = footer.clone();
-        hide_btn.connect_clicked(move |btn| {
-            update(&st, |s| s.hide_while_recording = !s.hide_while_recording);
-            let on = st.lock().settings.hide_while_recording;
-            set_btn_text(btn, hide_label(on));
-            btn.remove_css_class(if on { "toggle-chip" } else { "toggle-chip-on" });
-            btn.add_css_class(if on { "toggle-chip-on" } else { "toggle-chip" });
-            footer.set_text(&if on {
-                format!(
-                    "✓ The bar hides while recording; {} stops, {} pauses",
-                    crate::shortcuts::DEFAULT_LABEL,
-                    crate::shortcuts::PAUSE_LABEL
-                )
-            } else {
-                "○ The bar stays on screen while recording".to_string()
-            });
-        });
-    }
     countdown_row.append(&hide_btn);
     rec_card.append(&countdown_row);
 
@@ -547,9 +838,12 @@ pub fn build(state: &SharedStudioState, footer: &Label) -> GtkBox {
     let shortcut_row = GtkBox::new(Orientation::Horizontal, 6);
     shortcut_row.append(&crate::gui::icon("shortcut", 14));
     let shortcut_lbl = Label::new(Some(&format!(
-        "Record {}  ·  Pause {}",
+        "Record {}  ·  Pause {}  ·  Camera {}  ·  Retake {}  ·  AI {}",
         crate::shortcuts::DEFAULT_LABEL,
-        crate::shortcuts::PAUSE_LABEL
+        crate::shortcuts::PAUSE_LABEL.trim_start_matches("Ctrl+Alt+"),
+        crate::shortcuts::CAMERA_LABEL.trim_start_matches("Ctrl+Alt+"),
+        crate::shortcuts::RETAKE_LABEL.trim_start_matches("Ctrl+Alt+"),
+        crate::shortcuts::ASK_LABEL.trim_start_matches("Ctrl+Alt+")
     )));
     shortcut_lbl.add_css_class("panel-hint");
     shortcut_lbl.set_hexpand(true);
@@ -559,9 +853,13 @@ pub fn build(state: &SharedStudioState, footer: &Label) -> GtkBox {
     let shortcut_btn = icon_button(if ready { "check" } else { "keyboard" }, if ready { "Ready" } else { "Set up" });
     shortcut_btn.add_css_class(if ready { "toggle-chip-on" } else { "action-chip" });
     shortcut_btn.set_tooltip_text(Some(&format!(
-        "Adds {} (start / stop) and {} (pause) to your desktop shortcuts. Start / stop runs: {}",
+        "Adds {} (start / stop), {} (pause), {} (camera), {} (say the line again), and {} (ask the AI) to your \
+         desktop shortcuts. Start / stop runs: {}",
         crate::shortcuts::DEFAULT_LABEL,
         crate::shortcuts::PAUSE_LABEL,
+        crate::shortcuts::CAMERA_LABEL,
+        crate::shortcuts::RETAKE_LABEL,
+        crate::shortcuts::ASK_LABEL,
         crate::shortcuts::toggle_command()
     )));
     {
@@ -634,7 +932,7 @@ pub fn build(state: &SharedStudioState, footer: &Label) -> GtkBox {
     bg_card.append(&caption("PRESENTATION BACKGROUND"));
 
     let swatch_row = GtkBox::new(Orientation::Horizontal, 2);
-    let mut swatches = vec![swatch(|cr, w, h| {
+    let mut swatches = vec![swatch("No background", |cr, w, h| {
         // "None": a crossed-out frame.
         cr.set_source_rgba(0.5, 0.5, 0.55, 0.25);
         cr.paint().ok();
@@ -644,11 +942,10 @@ pub fn build(state: &SharedStudioState, footer: &Label) -> GtkBox {
         cr.line_to(w - 3.0, 3.0);
         cr.stroke().ok();
     })];
-    swatches[0].set_tooltip_text(Some("No background"));
     for preset in PRESETS {
         let (a, b) = swatch_colors(preset);
         let glow = preset.glows.first().map(|g| g.3);
-        let btn = swatch(move |cr, w, h| {
+        let btn = swatch(preset.name, move |cr, w, h| {
             let grad = gtk4::cairo::LinearGradient::new(0.0, 0.0, w, h);
             grad.add_color_stop_rgb(0.0, a[0], a[1], a[2]);
             grad.add_color_stop_rgb(1.0, b[0], b[1], b[2]);
@@ -663,10 +960,9 @@ pub fn build(state: &SharedStudioState, footer: &Label) -> GtkBox {
                 cr.paint().ok();
             }
         });
-        btn.set_tooltip_text(Some(preset.name));
         swatches.push(btn);
     }
-    let image_btn = swatch(|cr, w, h| {
+    let image_btn = swatch("Your own image…", |cr, w, h| {
         cr.set_source_rgba(0.5, 0.5, 0.55, 0.25);
         cr.paint().ok();
         cr.set_source_rgba(0.52, 0.55, 0.66, 0.95);
@@ -678,7 +974,6 @@ pub fn build(state: &SharedStudioState, footer: &Label) -> GtkBox {
         cr.close_path();
         cr.fill().ok();
     });
-    image_btn.set_tooltip_text(Some("Your own image…"));
     swatches.push(image_btn);
     for b in &swatches {
         swatch_row.append(b);
@@ -753,18 +1048,11 @@ pub fn build(state: &SharedStudioState, footer: &Label) -> GtkBox {
         })
     };
     pad_track.set_hexpand(true);
-    let shadow_btn = Button::with_label(if settings.background.shadow { "● Shadow" } else { "○ Shadow" });
-    shadow_btn.add_css_class(if settings.background.shadow { "toggle-chip-on" } else { "toggle-chip" });
-    {
-        let st = state.clone();
-        shadow_btn.connect_clicked(move |btn| {
-            update(&st, |s| s.background.shadow = !s.background.shadow);
-            let on = st.lock().settings.background.shadow;
-            set_btn_text(btn, if on { "● Shadow" } else { "○ Shadow" });
-            btn.remove_css_class(if on { "toggle-chip" } else { "toggle-chip-on" });
-            btn.add_css_class(if on { "toggle-chip-on" } else { "toggle-chip" });
-        });
-    }
+    set_name(&pad_track, "Space around the recording");
+    let shadow_btn = switch(state, footer, "Shadow", |s| &mut s.background.shadow, [
+        "○ No shadow".to_string(),
+        "✓ The recording casts a shadow on the background".to_string(),
+    ]);
     frame_row.append(&pad_track);
     frame_row.append(&shadow_btn);
     bg_card.append(&frame_row);

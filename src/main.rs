@@ -1,47 +1,159 @@
+/// What nobody can read any more, as in a terminal that was closed, is no
+/// reason to end a recording in a panic.
+#[cfg(not(test))]
+macro_rules! println {
+    ($($text:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($text)*);
+    }};
+}
+#[cfg(not(test))]
+macro_rules! eprintln {
+    ($($text:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($text)*);
+    }};
+}
+
+pub mod activity;
+pub mod agent;
+pub mod agent_ui;
+pub mod backdrop;
 pub mod backgrounds;
 pub mod bundled;
+pub mod camera_check;
 pub mod capture;
 pub mod compositor;
 pub mod cursor;
 pub mod cursor_track;
-pub mod decompiled_gsr;
+pub mod edit;
+pub mod editor;
 pub mod encoder;
 pub mod ffmpeg;
-pub mod editor;
+pub mod follow;
+pub mod framing;
 pub mod gui;
+pub mod helper;
 pub mod island_position;
+pub mod journal;
+pub mod listen;
+pub mod live;
+pub mod look;
+pub mod mcp;
+pub mod net;
+pub mod person;
+pub mod playback;
+pub mod preview;
 pub mod project;
+pub mod prompter;
 pub mod region_select;
 pub mod replay;
+pub mod report;
+pub mod resample;
+pub mod scene;
 pub mod settings;
-pub mod shaders;
 pub mod shortcuts;
+pub mod sound;
+pub mod speech;
 pub mod state;
 pub mod studio_panel;
 pub mod studio_render;
 pub mod symbolic_icon;
+pub mod ticker;
+pub mod timeline;
+pub mod transcribe;
+pub mod voice;
 pub mod web_ui;
 pub mod webcam;
 pub mod x11_above;
 pub mod zoom_engine;
+pub mod zoom_panel;
+pub mod zoom_plan;
 
 use crate::state::{SharedStudioState, StudioState};
 use anyhow::Context;
 use parking_lot::Mutex;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
+
+const HELP: &str = "\
+HyperGSR records your screen and camera.
+
+Usage: hypergsr [options]
+
+  (no options)               Open the recorder
+  --edit <video>             Open a video in the editor
+  --toggle-recording         Start or stop recording (for a keyboard shortcut)
+  --pause-recording          Pause or continue the recording
+  --toggle-camera            Fill the video with the camera, or go back
+  --scene <layout>           bubble, card, split, camera, or screen
+  --retake                   Say the last line again; the earlier try is cut
+  --ask-ai                   Pause and ask the AI agent that is helping
+  --recover                  Save recordings that were interrupted by a crash
+  --record-seconds <secs>    Record for so long without the recorder's window
+  --replay <keep> <run>      Buffer for <run> seconds, then save the last <keep>
+  --mcp                      Serve the recorder to AI agents (Model Context Protocol)
+  --agent <tool> [json]      The same tools from a shell; \"--agent help\" lists them
+  --web                      Serve Web Studio at http://127.0.0.1:7878
+  --report                   Print GPU and encoder information as JSON
+  --export-demo [output.mp4] Render an auto-zoom showcase
+  --render-capture           Render a raw capture again; prints its own usage
+  -h, --help                 Show this help
+  -V, --version              Show the version";
+
+/// Everything that may start with a dash, besides the shortcuts' flags.
+const OPTIONS: [&str; 21] = [
+    "--edit", "--scene", "--recover", "--json", "--record-seconds", "--pause", "--replay", "--mcp", "--agent", "--web",
+    "--web-only", "--report", "--export-demo", "--render-capture", "--aspect", "--format", "--cut", "--webcam",
+    "--scenes", "--level-voice", "--help",
+];
 
 fn print_banner(state: &SharedStudioState) {
-    let g = state.lock();
-    let r = &g.gsr_report;
-    println!("================================================================================");
-    println!("  ⚡ HyperGSR Notch Studio (gpu-recorder-rs) — Zero-Copy GPU & Auto-Zoom HUD");
-    println!("================================================================================");
-    println!("  • Decompiled Engine : {}/bin/gpu-screen-recorder (v{})", r.flatpak_path, r.gsr_version);
-    println!("  • Display & GPU     : {} | {} ({}) + {}", r.display_server, r.drm_card_path, r.gpu_vendor, r.nvidia_gpu_name);
-    println!("  • UI Mode           : Top-Notch Floating Bar (Cursor IDE Dark Minimal Theme)");
-    println!("  • Recordings Folder : {}", g.videos_dir.display());
-    println!("================================================================================");
+    println!("HyperGSR {}: recordings go to {}", env!("CARGO_PKG_VERSION"), state.lock().videos_dir.display());
+}
+
+/// When Ctrl+C, a closed terminal, or a logout first asked the recorder to
+/// end, in milliseconds of CLOCK_MONOTONIC; 0 if nothing did.
+static ASKED_TO_END: AtomicU64 = AtomicU64::new(0);
+
+fn asked_to_end() -> bool {
+    ASKED_TO_END.load(Ordering::Relaxed) != 0
+}
+
+/// Lets a recording be saved before the recorder ends. Another signal ends it
+/// at once, and the recording keeps its journal; but not within a second, as
+/// npm's launcher passes on the Ctrl+C that the recorder has got as well.
+fn catch_end_signals() {
+    extern "C" fn asked(_: libc::c_int) {
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+        let now = (now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000).max(1);
+        if ASKED_TO_END
+            .compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err_and(|first| now > first + 1000)
+        {
+            unsafe { libc::_exit(130) };
+        }
+    }
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            // Started with nohup, the recorder is to ignore a closed terminal.
+            if libc::sigaction(signal, std::ptr::null(), &mut action) != 0 || action.sa_sigaction == libc::SIG_IGN {
+                continue;
+            }
+            action.sa_sigaction = asked as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
+}
+
+/// A number of seconds from the command line.
+fn seconds(text: Option<&String>) -> Option<f32> {
+    text?.parse().ok().filter(|s: &f32| s.is_finite() && *s > 0.0)
 }
 
 fn find_layer_shell_library() -> Option<PathBuf> {
@@ -79,12 +191,104 @@ fn gdk_backend() -> &'static str {
     }
 }
 
+/// Returns memory that was freed to the computer, soon after an editor closed
+/// or a video was saved. The C library would keep it, well over 100 MB.
+pub fn return_memory(after: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(after);
+        #[cfg(target_env = "gnu")]
+        unsafe {
+            libc::malloc_trim(0)
+        };
+    });
+}
+
+/// What GTK reads from the environment, and what is set for this program only.
+const OWN_ENV: [&str; 5] = ["GDK_BACKEND", "GSK_RENDERER", "GDK_DEBUG", "GDK_DISABLE", "LD_PRELOAD"];
+
+/// Tells GTK in `cmd` to draw without the graphics card, which has videos to
+/// save. Left alone, it opens OpenGL under X11 for 100 MB and 30 threads that
+/// nothing uses. What was set before is kept for [`as_the_user`].
+fn draw_plainly(cmd: &mut std::process::Command) {
+    let was = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    for name in OWN_ENV {
+        if let Some(theirs) = was(name) {
+            cmd.env(format!("HYPERGSR_USER_{name}"), theirs);
+        }
+    }
+    // GTK 4.16 gave it a variable of its own.
+    let (switch, off) = if (gtk4::major_version(), gtk4::minor_version()) >= (4, 16) {
+        ("GDK_DISABLE", "gl,vulkan")
+    } else {
+        ("GDK_DEBUG", "gl-disable")
+    };
+    cmd.env(switch, was(switch).map_or(off.to_string(), |more| format!("{more},{off}")));
+    cmd.env("GDK_BACKEND", gdk_backend()).env("GSK_RENDERER", "cairo");
+}
+
+/// Another program: it gets the environment that this one was started with.
+pub fn as_the_user(program: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    for name in OWN_ENV {
+        let kept = format!("HYPERGSR_USER_{name}");
+        match std::env::var_os(&kept) {
+            Some(theirs) => cmd.env(name, theirs),
+            None => cmd.env_remove(name),
+        };
+        cmd.env_remove(kept);
+    }
+    cmd.env_remove("HYPERGSR_LAYER_SHELL");
+    cmd
+}
+
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if matches!(args.get(1).map(String::as_str), Some("-h" | "--help" | "help" | "--agent")) {
+        // Ends quietly when whoever reads this has enough, as in `| head`.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
+    match args.get(1).map(String::as_str) {
+        Some("-h" | "--help" | "help") => {
+            println!("{HELP}");
+            return Ok(());
+        }
+        Some("-V" | "-v" | "--version") => {
+            println!("{}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        // Its own arguments are free text.
+        Some("--agent") => {}
+        _ => {
+            let known = |a: &str| OPTIONS.contains(&a) || shortcuts::is_flag(a);
+            if let Some(odd) = args.iter().skip(1).find(|a| a.starts_with('-') && !known(a)) {
+                eprintln!("There is no option {odd}. \"hypergsr --help\" lists them.");
+                std::process::exit(2);
+            }
+        }
+    }
 
     // Bound to a desktop shortcut: start or stop the running recorder.
-    if let Some(flag) = args.iter().find(|a| *a == "--toggle-recording" || *a == "--pause-recording") {
+    if let Some(flag) = args.iter().find(|a| shortcuts::is_flag(a)) {
         return shortcuts::activate_running_recorder(flag);
+    }
+
+    // The recorder as tools for AI agents, and the same from a shell.
+    if args.get(1).is_some_and(|a| a == "--mcp") {
+        return mcp::serve();
+    }
+    if args.get(1).is_some_and(|a| a == "--agent") {
+        return agent::command(&args[2..]);
+    }
+
+    // --scene <name>: change the camera layout of the running recording.
+    if let Some(idx) = args.iter().position(|a| a == "--scene") {
+        const USAGE: &str = "usage: --scene bubble|card|split|camera|screen";
+        let name = args.get(idx + 1).context(USAGE)?;
+        settings::CameraLayout::parse(name).context(USAGE)?;
+        if !shortcuts::activate_in_running("scene", Some(glib::Variant::from(name.as_str())))? {
+            anyhow::bail!("HyperGSR is not running");
+        }
+        return Ok(());
     }
 
     // --edit <video>: open the editor in the running island, or start one
@@ -109,6 +313,7 @@ fn main() -> anyhow::Result<()> {
             || a == "--record-seconds"
             || a == "--replay"
             || a == "--render-capture"
+            || a == "--recover"
             || a == "--web"
             || a == "--web-only"
     });
@@ -116,10 +321,8 @@ fn main() -> anyhow::Result<()> {
         use std::os::unix::process::CommandExt;
         let exe = std::env::current_exe()?;
         let mut cmd = std::process::Command::new(exe);
-        cmd.args(&args[1..])
-            .env("HYPERGSR_LAYER_SHELL", "1")
-            .env("GDK_BACKEND", gdk_backend())
-            .env("GSK_RENDERER", "cairo");
+        cmd.args(&args[1..]).env("HYPERGSR_LAYER_SHELL", "1");
+        draw_plainly(&mut cmd);
         // gtk4-layer-shell must be loaded before libwayland-client, so it is preloaded
         // from wherever the distro, a /usr/local source build, or Flatpak installed it.
         if let Some(layer_so) = find_layer_shell_library() {
@@ -134,6 +337,10 @@ fn main() -> anyhow::Result<()> {
         let err = cmd.exec();
         anyhow::bail!("Failed to exec with layer-shell: {err}");
     }
+    if !is_cli_mode {
+        // The library is loaded; FFmpeg and the like must not load it too.
+        std::env::remove_var("LD_PRELOAD");
+    }
 
     if !args.iter().any(|a| a == "--report" || a == "--export-demo") {
         ffmpeg::warm_up();
@@ -143,10 +350,7 @@ fn main() -> anyhow::Result<()> {
 
     // Mode 0: --record-seconds <secs> (Zero-copy PipeWire DMA-BUF + GPU recording test)
     if let Some(idx) = args.iter().position(|a| a == "--record-seconds") {
-        let secs: f32 = args
-            .get(idx + 1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(3.0);
+        let secs = seconds(args.get(idx + 1)).context("usage: --record-seconds <seconds>")?;
         // --pause <at>:<seconds> pauses once, for testing.
         let pause: Option<(f32, f32)> = args
             .iter()
@@ -156,20 +360,34 @@ fn main() -> anyhow::Result<()> {
             .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
         let mut paused_since: Option<std::time::Instant> = None;
         print_banner(&state);
-        let out_path = state.lock().start_recording()?;
-        println!(
-            "● Recording the screen for {secs:.1}s -> {}",
-            out_path.display()
-        );
+        // Saves off the lock: the listener needs it to finish.
+        let save = || -> anyhow::Result<()> {
+            let Some(job) = state.lock().take_recording() else { return Ok(()) };
+            println!("✔ Saved {}", job.complete(&AtomicU32::new(0))?.path.display());
+            Ok(())
+        };
+        catch_end_signals();
+        state.lock().start_recording()?;
+        println!("● Recording the screen for {secs:.1} s; Ctrl+C stops earlier");
         // The clock starts with the first captured frame, after the portal.
         let wait_start = std::time::Instant::now();
         loop {
+            if asked_to_end() {
+                break;
+            }
             let mut g = state.lock();
             g.tick();
             if let Some(reason) = g.poll_capture_failure() {
+                let started = g.has_begun();
                 drop(g);
-                let _ = state.lock().stop_recording();
-                anyhow::bail!("Recording failed: {reason}");
+                let saved = save();
+                if started {
+                    saved?;
+                }
+                anyhow::bail!("the recording {}: {reason}", if started { "stopped" } else { "did not start" });
+            }
+            if let Some(reason) = g.poll_webcam_failure() {
+                eprintln!("⚠ Recording without the camera: {reason}");
             }
             if let Some(reason) = g.capture_paused.clone() {
                 drop(g);
@@ -192,14 +410,30 @@ fn main() -> anyhow::Result<()> {
                 break;
             }
             if elapsed.is_none() && wait_start.elapsed().as_secs() > 120 {
-                anyhow::bail!("Screen capture did not start within two minutes");
+                let job = state.lock().take_recording();
+                if let Some(job) = job {
+                    job.discard();
+                }
+                anyhow::bail!("the screen share did not start within two minutes");
             }
-            std::thread::sleep(std::time::Duration::from_millis(16));
+            std::thread::sleep(Duration::from_millis(16));
         }
-        if let Some(saved) = state.lock().stop_recording()? {
-            println!("✔ Saved Zero-Copy GPU recording -> {}", saved.display());
-        }
-        return Ok(());
+        return save();
+    }
+
+    // --recover: save what a crash, a power cut, or a full disk interrupted.
+    // The recorder starts this itself, and reads what `--json` prints.
+    if args.iter().any(|a| a == "--recover") {
+        let json = args.iter().any(|a| a == "--json");
+        let folders = state.lock().folders();
+        let mut failed = false;
+        state::finish_all(&folders, |saved| {
+            failed |= saved.is_err();
+            let (Ok(news) | Err(news)) = saved;
+            let line = if json { serde_json::to_string(&news).ok() } else { None };
+            println!("{}", line.unwrap_or_else(|| format!("{}. {}", news.title, news.text)));
+        });
+        std::process::exit(i32::from(failed));
     }
 
     // --replay <keep> <run>: run instant replay for <run> seconds, then save
@@ -220,9 +454,9 @@ fn main() -> anyhow::Result<()> {
             if started.elapsed().as_secs() > 120 {
                 anyhow::bail!("Screen capture did not start within two minutes");
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(50));
         }
-        std::thread::sleep(std::time::Duration::from_secs(run.into()));
+        std::thread::sleep(Duration::from_secs(run.into()));
         if let Some(reason) = state.lock().poll_replay_failure() {
             anyhow::bail!("instant replay stopped: {reason}");
         }
@@ -245,7 +479,8 @@ fn main() -> anyhow::Result<()> {
         else {
             anyhow::bail!(
                 "usage: --render-capture <capture.mp4> <telemetry.json> <out> [<capture.cursor>] \
-                 [--aspect wide|vertical|square] [--format mp4|webm|gif] [--cut <from>:<to>]..."
+                 [--aspect wide|vertical|square] [--format mp4|webm|gif] [--cut <from>:<to>]... \
+                 [--webcam <video>@<sec>] [--scenes <sec>:<layout>,...] [--level-voice]"
             );
         };
         let cursor = args
@@ -276,6 +511,18 @@ fn main() -> anyhow::Result<()> {
         let events: Vec<encoder::RecordedZoomEvent> =
             serde_json::from_str(&std::fs::read_to_string(telemetry)?)?;
         let settings = state.lock().settings.clone();
+        // --scenes 0:camera,4.5:split: the layout from each second on.
+        let scenes: scene::Scenes = match option("--scenes") {
+            Some(list) => list
+                .split(',')
+                .map(|s| {
+                    let (t, name) = s.split_once(':')?;
+                    Some((t.parse().ok()?, settings::CameraLayout::parse(name)?))
+                })
+                .collect::<Option<_>>()
+                .context("--scenes takes <sec>:<layout>,... with bubble, card, split, camera, or screen")?,
+            None => vec![(0.0, settings.camera_layout)],
+        };
         // --webcam <video>@<sec>: a camera clip whose <sec> mark lines up
         // with the capture's first frame.
         let webcam = option("--webcam").and_then(|v| v.rsplit_once('@')).and_then(|(path, offset)| {
@@ -285,6 +532,10 @@ fn main() -> anyhow::Result<()> {
                 clock: vec![webcam::ClockSpan { shift: 0.0, zero: offset.parse().ok()?, last: f64::INFINITY }],
                 corner: if settings.webcam == settings::Webcam::Left { settings::Webcam::Left } else { settings::Webcam::Right },
                 size: settings.webcam_size,
+                scenes: scene::normalized(scenes),
+                mirror: settings.webcam_mirror,
+                blur: settings.room_blur,
+                follow: settings.follow_face,
             })
         });
         let job = studio_render::RenderJob {
@@ -292,6 +543,7 @@ fn main() -> anyhow::Result<()> {
             output: PathBuf::from(output),
             events,
             auto_zoom: settings.auto_zoom,
+            zoom: Default::default(),
             region: settings.active_region(),
             background: settings.background.clone(),
             quality: settings.quality,
@@ -303,17 +555,21 @@ fn main() -> anyhow::Result<()> {
             aspect,
             format,
             webcam,
+            level_voice: args.iter().any(|a| a == "--level-voice"),
+            held: None,
         };
         let started = std::time::Instant::now();
-        let saved = studio_render::render(&job, &std::sync::atomic::AtomicU32::new(0))?;
-        println!("✔ Rendered {} in {:.1}s", saved.display(), started.elapsed().as_secs_f32());
+        let saved = studio_render::render(&job, &AtomicU32::new(0))?;
+        println!("✔ Rendered {} in {:.1}s", saved.video.display(), started.elapsed().as_secs_f32());
+        if let Some(lacks) = saved.lacks {
+            eprintln!("⚠ {lacks}");
+        }
         return Ok(());
     }
 
-    // Mode 1: --report (Print decompiled binary inspection & pipeline report and exit)
+    // Mode 1: --report (Print what this computer has, for bug reports, and exit)
     if args.iter().any(|a| a == "--report") {
-        let g = state.lock();
-        println!("{}", serde_json::to_string_pretty(&g.gsr_report)?);
+        println!("{}", serde_json::to_string_pretty(&report::Report::probe())?);
         return Ok(());
     }
 
@@ -362,7 +618,6 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::cursor::{CursorConfig, CursorTracker};
     use crate::zoom_engine::{AutoZoomMode, ZoomConfig, ZoomEngine};
 
@@ -448,31 +703,28 @@ mod tests {
 
     #[test]
     fn test_camera_trajectory_planner_bounded_and_c2_smooth() {
-        use crate::encoder::{build_smooth_60fps_camera_frames, RecordedZoomEvent};
+        use crate::zoom_plan::{camera_path, Moment, Pointer};
 
-        // Simulate a 66-second recording where the old telemetry stayed stuck at 2.15x
-        let mut events = Vec::new();
+        // A 66-second recording
+        let mut moments = Vec::new();
         for i in 0..1650 {
             let t = i as f32 * 0.04;
             // Cursor moves occasionally then rests for long periods
             let phase = (t / 12.0).floor();
             let cx = (0.2 + 0.15 * phase).clamp(0.15, 0.85);
             let cy = (0.3 + 0.10 * phase).clamp(0.15, 0.85);
-            events.push(RecordedZoomEvent {
-                timestamp_sec: t,
-                center_x: cx,
-                center_y: cy,
-                zoom: if t > 1.0 { 2.15 } else { 1.0 },
-                cursor_x: cx,
-                cursor_y: cy,
+            moments.push(Moment {
+                t: t.into(),
+                x: cx,
+                y: cy,
+                pointer: Pointer::Shown,
                 clicked: (i % 350) == 40,
-                manual_lock: false,
-                off_capture: false,
+                lock: 0.0,
             });
         }
 
         let total_frames = 66 * 60;
-        let frames = build_smooth_60fps_camera_frames(&events, total_frames);
+        let frames = camera_path(&moments, &[(0.0, 66.0)], total_frames, 16.0 / 9.0, &Default::default(), &|_, _| false);
         assert_eq!(frames.len(), total_frames);
 
         // 1. Verify camera returns to wide view (< 1.08x) for the majority of the 66s video
@@ -492,8 +744,8 @@ mod tests {
     #[test]
     fn test_manual_combo_zoom_and_custom_self_binder() {
         use crate::cursor::SystemInputState;
-        use crate::encoder::{build_smooth_60fps_camera_frames, RecordedZoomEvent};
         use crate::zoom_engine::{ComboActionMode, ZoomComboBinding};
+        use crate::zoom_plan::{camera_path, Moment, Pointer};
 
         let mut engine = ZoomEngine::new();
         let mut tracker = CursorTracker::new();
@@ -573,38 +825,26 @@ mod tests {
         engine.step(7000, s_off, c_off, 0, &zoom_cfg);
         assert!(!engine.manual_locked, "Second combo trigger should unlock manual zoom!");
 
-        // 5. Verify encoder trajectory planner honors a 5-second manual_lock segment without cutting it off at 1.75s
-        let mut events = Vec::new();
+        // 5. The saved video's camera honors a 5-second manual lock without cutting it off like an automatic zoom
+        let mut moments = Vec::new();
         for i in 0..200 {
             let t = i as f32 * 0.04; // 8 seconds total
             let locked = (1.0..=6.0).contains(&t);
-            events.push(RecordedZoomEvent {
-                timestamp_sec: t,
-                center_x: 0.65,
-                center_y: 0.40,
-                zoom: if locked { 2.40 } else { 1.0 },
-                cursor_x: 0.65,
-                cursor_y: 0.40,
+            moments.push(Moment {
+                t: t.into(),
+                x: 0.65,
+                y: 0.40,
+                pointer: Pointer::Shown,
                 clicked: false,
-                manual_lock: locked,
-                off_capture: false,
+                lock: if locked { 2.40 } else { 0.0 },
             });
         }
-        let frames = build_smooth_60fps_camera_frames(&events, 8 * 60);
+        let frames = camera_path(&moments, &[(0.0, 8.0)], 8 * 60, 16.0 / 9.0, &Default::default(), &|_, _| false);
         // At t = 4.5s (frame 270), well past the 1.75s auto-zoom cap, manual_lock must STILL be zoomed in > 2.2x!
         assert!(
             frames[270].2 > 2.25,
             "Encoder trajectory planner must preserve manual_lock zoom at t=4.5s! Got {}",
             frames[270].2
         );
-    }
-
-    #[test]
-    fn test_decompiled_gsr_probe_and_shaders() {
-        let report = decompiled_gsr::GsrDecompiledReport::probe_system();
-        assert_eq!(report.gsr_version, "6.1.4");
-        assert!(report.wayland_bridge_bug_detected);
-        assert!(shaders::DECOMPILED_GSR_NV12_SHADER.contains("samplerExternalOES"));
-        assert!(shaders::HYPERGSR_FRAGMENT_SHADER_ES3.contains("u_ripple_0"));
     }
 }

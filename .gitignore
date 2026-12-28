@@ -1,6 +1,9 @@
 # Rust build artifacts
 /target/
 
+# Capture helper built by install.sh and CI
+/bin/hypergsr-pw-capture
+
 # Generated npm native bundles and tarballs
 /native/
 /*.tgz

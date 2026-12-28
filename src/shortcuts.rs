@@ -6,7 +6,7 @@
 //! activates the running island's action over D-Bus.
 
 use anyhow::{bail, Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const APP_ID: &str = "io.github.KunalSiyag.gpu_recorder_rs";
@@ -14,6 +14,9 @@ const APP_OBJECT_PATH: &str = "/io/github/KunalSiyag/gpu_recorder_rs";
 /// The start/stop combination installed by [`install`], as shown to people.
 pub const DEFAULT_LABEL: &str = "Ctrl+Alt+R";
 pub const PAUSE_LABEL: &str = "Ctrl+Alt+P";
+pub const CAMERA_LABEL: &str = "Ctrl+Alt+C";
+pub const RETAKE_LABEL: &str = "Ctrl+Alt+Z";
+pub const ASK_LABEL: &str = "Ctrl+Alt+A";
 
 /// One desktop keybinding (always Ctrl+Alt plus `key`).
 struct Binding {
@@ -22,6 +25,8 @@ struct Binding {
     /// Island action the flag activates.
     action: &'static str,
     key: &'static str,
+    /// What pressing it does, after its label.
+    does: &'static str,
     label: &'static str,
     description: &'static str,
     /// GNOME custom-keybinding path.
@@ -33,6 +38,7 @@ const BINDINGS: &[Binding] = &[
         flag: "--toggle-recording",
         action: "toggle-record",
         key: "r",
+        does: "records",
         label: DEFAULT_LABEL,
         description: "HyperGSR: start or stop recording",
         gnome_path: "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/hypergsr/",
@@ -41,11 +47,49 @@ const BINDINGS: &[Binding] = &[
         flag: "--pause-recording",
         action: "pause-record",
         key: "p",
+        does: "pauses",
         label: PAUSE_LABEL,
         description: "HyperGSR: pause or continue recording",
         gnome_path: "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/hypergsr-pause/",
     },
+    Binding {
+        flag: "--toggle-camera",
+        action: "toggle-camera",
+        key: "c",
+        does: "shows the camera",
+        label: CAMERA_LABEL,
+        description: "HyperGSR: fill the video with the camera, or go back",
+        gnome_path: "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/hypergsr-camera/",
+    },
+    Binding {
+        flag: "--retake",
+        action: "retake",
+        key: "z",
+        does: "retakes",
+        label: RETAKE_LABEL,
+        description: "HyperGSR: say the line again; the last try is cut",
+        gnome_path: "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/hypergsr-retake/",
+    },
+    Binding {
+        flag: "--ask-ai",
+        action: "ask-ai",
+        key: "a",
+        does: "asks the AI",
+        label: ASK_LABEL,
+        description: "HyperGSR: pause and ask the AI agent that helps",
+        gnome_path: "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/hypergsr-ask/",
+    },
 ];
+
+/// Whether `flag` is one that a keybinding runs.
+pub fn is_flag(flag: &str) -> bool {
+    BINDINGS.iter().any(|b| b.flag == flag)
+}
+
+/// Shell command that connects Claude Code to the recorder.
+pub fn mcp_command() -> String {
+    format!("claude mcp add --scope user hypergsr -- {}", command_for("--mcp"))
+}
 
 /// Shell command the start/stop keybinding runs.
 pub fn toggle_command() -> String {
@@ -61,15 +105,15 @@ fn command_for(flag: &str) -> String {
         .and_then(|p| p.canonicalize().ok())
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "hypergsr".to_string());
-    if exe.contains(' ') {
-        format!("'{exe}' {flag}")
-    } else {
+    if exe.chars().all(|c| c.is_alphanumeric() || "_@+=:,./-".contains(c)) {
         format!("{exe} {flag}")
+    } else {
+        format!("'{}' {flag}", exe.replace('\'', r"'\''"))
     }
 }
 
-/// Runs a shortcut's command-line `flag` (`--toggle-recording` or
-/// `--pause-recording`) against the running island. Start/stop with no
+/// Runs a shortcut's command-line `flag` (such as `--toggle-recording`)
+/// against the running island. Start/stop with no
 /// island running starts one that begins recording right away.
 pub fn activate_running_recorder(flag: &str) -> Result<()> {
     let Some(binding) = BINDINGS.iter().find(|b| b.flag == flag) else {
@@ -135,7 +179,9 @@ fn desktop() -> String {
 }
 
 fn cosmic_file() -> PathBuf {
-    crate::bundled::home_dir().join(".config/cosmic/com.system76.CosmicSettings.Shortcuts/v1/custom")
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|dir| dir.is_absolute());
+    let config = config.unwrap_or_else(|| crate::bundled::home_dir().join(".config"));
+    config.join("cosmic/com.system76.CosmicSettings.Shortcuts/v1/custom")
 }
 
 /// Whether the start/stop keybinding exists on this desktop.
@@ -151,18 +197,18 @@ pub fn all_installed() -> bool {
 fn installed_binding(binding: &Binding) -> bool {
     let d = desktop();
     if d.contains("cosmic") {
-        return std::fs::read_to_string(cosmic_file()).is_ok_and(|t| t.contains(binding.flag));
+        return std::fs::read_to_string(cosmic_file()).is_ok_and(|t| cosmic_command(&t, binding.flag).is_some_and(runs));
     }
     if d.contains("gnome") {
         return gnome_get(&format!("{GNOME_KEY}:{}", binding.gnome_path), "command")
-            .is_some_and(|c| c.contains(binding.flag));
+            .and_then(|c| glib::Variant::parse(Some(glib::VariantTy::STRING), &c).ok()?.get::<String>())
+            .is_some_and(|c| c.contains(binding.flag) && runs(&c));
     }
     false
 }
 
-/// Adds the Ctrl+Alt+R (start/stop) and Ctrl+Alt+P (pause) keybindings to
-/// COSMIC or GNOME. Elsewhere, returns an error that tells the user which
-/// command to bind.
+/// Adds the keybindings to COSMIC or GNOME. Elsewhere, returns an error that
+/// tells the user which command to bind.
 pub fn install() -> Result<String> {
     if std::env::var_os("FLATPAK_ID").is_some() {
         bail!(
@@ -182,54 +228,48 @@ pub fn install() -> Result<String> {
             toggle_command()
         )
     };
-    if !skipped.is_empty() {
-        return Ok(format!(
-            "{DEFAULT_LABEL} starts and stops recording ({} is taken by another shortcut)",
-            skipped.join(", ")
-        ));
-    }
-    if d.contains("cosmic") || d.contains("gnome") {
-        return Ok(format!("{DEFAULT_LABEL} starts and stops recording, {PAUSE_LABEL} pauses"));
-    }
-    bail!(
-        "bind {DEFAULT_LABEL} to `{}` in your desktop's keyboard settings",
-        toggle_command()
-    )
+    Ok(summary(&skipped))
 }
 
-/// COSMIC keeps custom shortcuts as a RON map; missing entries are
-/// appended before the closing brace, after a one-time backup. Returns the
-/// labels skipped because another shortcut already uses them.
+/// Tells which keys do what now, and which ones were taken. The drawer has
+/// room for some 80 characters.
+fn summary(skipped: &[&str]) -> String {
+    let set_up = BINDINGS.iter().filter(|b| !skipped.contains(&b.label));
+    let set_up: Vec<String> = set_up.map(|b| format!("{} {}", b.key.to_uppercase(), b.does)).collect();
+    let taken = if skipped.is_empty() { String::new() } else { format!(". Taken: {}", skipped.join(", ")) };
+    format!("Ctrl+Alt with {}{taken}", set_up.join(", "))
+}
+
+/// Whether the program that a shortcut's `command` starts is still there: it
+/// may have been moved or updated since.
+fn runs(command: &str) -> bool {
+    let program = match command.strip_prefix('\'') {
+        Some(quoted) => quoted.split('\'').next(),
+        None => command.split(' ').next(),
+    };
+    program.is_some_and(|p| !p.starts_with('/') || Path::new(p).exists())
+}
+
+/// The command of the COSMIC shortcut that runs `flag`.
+fn cosmic_command<'a>(text: &'a str, flag: &str) -> Option<&'a str> {
+    let end = text.find(flag)? + flag.len();
+    let start = text[..end].rfind("Spawn(\"")? + "Spawn(\"".len();
+    Some(&text[start..end])
+}
+
+/// Adds the keybindings to COSMIC's file of custom shortcuts, after a
+/// one-time backup. Returns the labels skipped because another shortcut
+/// already uses them.
 fn install_cosmic() -> Result<Vec<&'static str>> {
     let path = cosmic_file();
-    let mut text = std::fs::read_to_string(&path).unwrap_or_else(|_| "{\n}\n".to_string());
-    let mut skipped = Vec::new();
-    let mut changed = false;
-    for binding in BINDINGS {
-        if text.contains(binding.flag) {
-            continue;
-        }
-        if cosmic_has_binding(&text, &["Alt", "Ctrl"], binding.key) {
-            if binding.action == "toggle-record" {
-                bail!("{DEFAULT_LABEL} is already used by another COSMIC shortcut");
-            }
-            skipped.push(binding.label);
-            continue;
-        }
-        let Some(end) = text.rfind('}') else {
-            bail!("cannot read {}", path.display());
-        };
-        let command = command_for(binding.flag).replace('\\', "\\\\").replace('"', "\\\"");
-        let entry = format!(
-            "    (\n        modifiers: [\n            Ctrl,\n            Alt,\n        ],\n        key: \"{}\",\n        description: Some(\"{}\"),\n    ): Spawn(\"{command}\"),\n",
-            binding.key, binding.description
-        );
-        let head = text[..end].trim_end();
-        let sep = if head.ends_with('{') || head.ends_with(',') { "\n" } else { ",\n" };
-        text = format!("{head}{sep}{entry}{}", &text[end..]);
-        changed = true;
-    }
-    if !changed {
+    let old = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => "{\n}\n".to_string(),
+        // Not to be replaced: these are the user's own shortcuts.
+        Err(err) => bail!("cannot read {} ({err})", path.display()),
+    };
+    let (text, skipped) = with_bindings(old.clone()).with_context(|| format!("in {}", path.display()))?;
+    if text == old {
         return Ok(skipped);
     }
     if let Some(dir) = path.parent() {
@@ -243,6 +283,40 @@ fn install_cosmic() -> Result<Vec<&'static str>> {
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, &path)?;
     Ok(skipped)
+}
+
+/// Adds the keybindings to `text`, COSMIC's custom shortcuts as a RON map, and
+/// says which it left out. Those that start a program that has moved are put
+/// right. Nothing else is touched.
+fn with_bindings(mut text: String) -> Result<(String, Vec<&'static str>)> {
+    let mut skipped = Vec::new();
+    for binding in BINDINGS {
+        let command = command_for(binding.flag).replace('\\', "\\\\").replace('"', "\\\"");
+        if let Some(old) = cosmic_command(&text, binding.flag) {
+            if !runs(old) {
+                text = text.replacen(old, &command, 1);
+            }
+            continue;
+        }
+        if cosmic_has_binding(&text, &["Alt", "Ctrl"], binding.key) {
+            if binding.action == "toggle-record" {
+                bail!("{DEFAULT_LABEL} is already used by another COSMIC shortcut");
+            }
+            skipped.push(binding.label);
+            continue;
+        }
+        let Some(end) = text.rfind('}') else {
+            bail!("this is not a list of shortcuts");
+        };
+        let entry = format!(
+            "    (\n        modifiers: [\n            Ctrl,\n            Alt,\n        ],\n        key: \"{}\",\n        description: Some(\"{}\"),\n    ): Spawn(\"{command}\"),\n",
+            binding.key, binding.description
+        );
+        let head = text[..end].trim_end();
+        let sep = if head.ends_with('{') || head.ends_with(',') { "\n" } else { ",\n" };
+        text = format!("{head}{sep}{entry}{}", &text[end..]);
+    }
+    Ok((text, skipped))
 }
 
 fn cosmic_has_binding(text: &str, modifiers: &[&str], key: &str) -> bool {
@@ -300,7 +374,8 @@ fn install_gnome(binding: &Binding) -> Result<()> {
     }
     let schema = format!("{GNOME_KEY}:{path}");
     gnome_set(&schema, "name", &format!("'{}'", binding.description))?;
-    gnome_set(&schema, "command", &format!("'{}'", command_for(binding.flag).replace('\'', "")))?;
+    let command = command_for(binding.flag).replace('\\', "\\\\").replace('"', "\\\"");
+    gnome_set(&schema, "command", &format!("\"{command}\""))?;
     gnome_set(&schema, "binding", &format!("'<Control><Alt>{}'", binding.key))?;
     Ok(())
 }
@@ -308,6 +383,45 @@ fn install_gnome(binding: &Binding) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn says_what_every_key_does() {
+        let all = summary(&[]);
+        assert!(all.len() < 82, "{all}");
+        for key in ["R records", "P pauses", "C shows", "Z retakes", "A asks"] {
+            assert!(all.contains(key), "{key}: {all}");
+        }
+        let some = summary(&[CAMERA_LABEL]);
+        assert!(some.ends_with("Taken: Ctrl+Alt+C") && !some.contains("shows"), "{some}");
+    }
+
+    #[test]
+    fn a_shortcut_to_a_program_that_moved_is_not_ready() {
+        let here = std::env::current_exe().unwrap().display().to_string();
+        let text = format!("{{ (key: \"r\"): Spawn(\"{here} --retake\"), (key: \"p\"): Spawn(\"/gone/hypergsr --pause-recording\"), }}");
+        assert!(cosmic_command(&text, "--retake").is_some_and(runs));
+        assert_eq!(cosmic_command(&text, "--pause-recording"), Some("/gone/hypergsr --pause-recording"));
+        assert!(!runs("/gone/hypergsr --pause-recording") && !runs("'/gone too/hypergsr' --retake"));
+        assert!(runs("hypergsr --retake") && runs("flatpak run some.app --retake"));
+        assert_eq!(cosmic_command(&text, "--ask-ai"), None);
+    }
+
+    #[test]
+    fn the_users_own_cosmic_shortcuts_stay_as_they_are() {
+        let own = "    (\n        modifiers: [\n            Ctrl,\n            Alt,\n        ],\n        key: \"c\",\n    ): Spawn(\"calculator \\\"x\\\"\")";
+        let moved = "    (\n        modifiers: [\n            Super,\n        ],\n        key: \"F9\",\n    ): Spawn(\"/gone/hypergsr --retake\")";
+        let (text, skipped) = with_bindings(format!("{{\n{own},\n{moved}\n}}\n")).unwrap();
+        assert!(text.contains(own), "{text}");
+        assert_eq!(skipped, [CAMERA_LABEL]);
+        // Their own key for it is kept, and works again.
+        assert!(text.contains("F9") && !text.contains("/gone/"), "{text}");
+        assert_eq!(text.matches("--retake").count(), 1);
+        assert_eq!(text.matches("Spawn(").count(), 5);
+        assert_eq!(text.matches('(').count(), text.matches(')').count());
+        // Doing it again changes nothing.
+        assert_eq!(with_bindings(text.clone()).unwrap(), (text, skipped));
+        assert!(with_bindings("nonsense".to_string()).is_err());
+    }
 
     #[test]
     fn finds_existing_cosmic_bindings() {

@@ -9,5 +9,6 @@
 ## Checklist
 
 - [ ] `cargo test` passes
+- [ ] `cargo clippy --all-targets -- -D warnings` is clean
 - [ ] `cargo build --release` has no new warnings
 - [ ] `npm test` passes (only if `npm/` or `package.json` changed)

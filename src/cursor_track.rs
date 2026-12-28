@@ -122,6 +122,26 @@ impl CursorTrack {
         (s.shape != 0).then_some((s.x, s.y))
     }
 
+    /// Where the cursor is at video time `t` while an app hides it, as many do
+    /// while one types. `None` when it is visible, or left the recorded stream.
+    pub fn hidden_at(&self, t: f64) -> Option<(f32, f32)> {
+        let i = self.samples.partition_point(|s| s.t <= t).checked_sub(1)?;
+        if self.samples[i].shape != 0 {
+            return None;
+        }
+        let seen = self.samples[..i].iter().rposition(|s| s.shape != 0)?;
+        let last = self.samples[seen];
+        // One that left was on its way over the edge.
+        let before = seen.checked_sub(1).map(|j| self.samples[j]).filter(|b| b.shape != 0 && last.t - b.t < 0.05);
+        let (dx, dy) = before.map_or((0.0, 0.0), |b| (last.x - b.x, last.y - b.y));
+        let (w, h) = self.stream_size.map(|(w, h)| (w as f32, h as f32))?;
+        let inside = |p: f32, step: f32, size: f32| {
+            let next = p + 2.0 * step;
+            p.min(next) > size * 0.01 && p.max(next) < size * 0.99
+        };
+        (inside(last.x, dx, w) && inside(last.y, dy, h)).then_some((last.x, last.y))
+    }
+
     /// Appends `other`, moved by `shift` seconds and cut after `last`
     /// seconds of its own time (the joined video's timeline).
     pub fn append_shifted(&mut self, other: CursorTrack, shift: f64, last: f64) {
@@ -415,6 +435,17 @@ mod tests {
     fn tracks_without_a_first_frame_are_rejected() {
         assert!(CursorTrack::parse("HGSR-CURSOR 1\nP 1 1 1 0\n").is_err());
         assert!(CursorTrack::parse("garbage").is_err());
+    }
+
+    #[test]
+    fn a_hidden_cursor_is_told_from_one_that_left() {
+        let t = CursorTrack::parse(TRACK).unwrap();
+        assert_eq!(t.hidden_at(1.7), None, "visible");
+        assert_eq!(t.hidden_at(2.2), Some((300.0, 400.0)));
+        assert_eq!(t.hidden_at(2.7), None, "visible again");
+        let left = "HGSR-CURSOR 1\nS 1 1 1 0 0 ff0000ff\nP 0 1700 500 1\nT 0 1920 1080\nP 1000000000 1800 500 1\n\
+            P 1016000000 1860 500 1\nP 1032000000 1860 500 0\n";
+        assert_eq!(CursorTrack::parse(left).unwrap().hidden_at(2.0), None, "on its way over the edge");
     }
 
     #[test]

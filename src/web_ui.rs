@@ -3,9 +3,10 @@ use crate::encoder::HardwareEncoderBackend;
 use crate::state::SharedStudioState;
 use crate::zoom_engine::AutoZoomMode;
 use axum::{
-    extract::State,
-    http::{header, StatusCode},
-    response::{Html, IntoResponse},
+    extract::{Request, State},
+    http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -49,13 +50,14 @@ pub async fn start_web_studio_server(state: SharedStudioState, port: u16) -> any
     let app = Router::new()
         .route("/", get(index_html))
         .route("/api/telemetry", get(get_telemetry))
-        .route("/api/decompiled", get(get_decompiled_report))
+        .route("/api/report", get(get_report))
         .route("/api/frame.jpg", get(get_preview_jpeg))
         .route("/api/interact", post(post_cursor_interact))
         .route("/api/manual-zoom", post(post_manual_zoom))
         .route("/api/settings", post(post_settings))
         .route("/api/record/toggle", post(post_toggle_record))
         .route("/api/export-showcase", post(post_export_showcase))
+        .layer(middleware::from_fn(move |request, next| only_this_page(port, request, next)))
         .with_state(state);
 
     let addr = format!("127.0.0.1:{port}");
@@ -64,8 +66,26 @@ pub async fn start_web_studio_server(state: SharedStudioState, port: u16) -> any
     Ok(())
 }
 
-async fn index_html() -> Html<&'static str> {
-    Html(STUDIO_WEB_HTML)
+/// Whether a request is from this page, or from a program on this computer. A browser lets every website send
+/// requests to local addresses, and a website can make its own name point here to read the answers as well.
+fn is_from_this_page(headers: &HeaderMap, port: u16) -> bool {
+    let text = |name| headers.get(name).map(|v| v.to_str().unwrap_or(""));
+    let Some(host) = text(header::HOST) else { return false };
+    let ours = [format!("127.0.0.1:{port}"), format!("localhost:{port}")].iter().any(|o| host.eq_ignore_ascii_case(o));
+    ours && text(header::ORIGIN).is_none_or(|origin| origin.eq_ignore_ascii_case(&format!("http://{host}")))
+}
+
+/// Without this, any website open in a browser could start a recording of the screen.
+async fn only_this_page(port: u16, request: Request, next: Next) -> Response {
+    if is_from_this_page(request.headers(), port) {
+        return next.run(request).await;
+    }
+    (StatusCode::FORBIDDEN, format!("Open Web Studio at http://127.0.0.1:{port}. Other websites cannot use it.")).into_response()
+}
+
+async fn index_html() -> impl IntoResponse {
+    // Not in a frame, where another website could have the user click Record without seeing it.
+    ([(header::X_FRAME_OPTIONS, "DENY")], Html(STUDIO_WEB_HTML))
 }
 
 async fn get_telemetry(State(state): State<SharedStudioState>) -> impl IntoResponse {
@@ -74,9 +94,8 @@ async fn get_telemetry(State(state): State<SharedStudioState>) -> impl IntoRespo
     Json(g.snapshot())
 }
 
-async fn get_decompiled_report(State(state): State<SharedStudioState>) -> impl IntoResponse {
-    let g = state.lock();
-    Json(g.gsr_report.clone())
+async fn get_report() -> impl IntoResponse {
+    Json(tokio::task::spawn_blocking(crate::report::Report::probe).await.ok())
 }
 
 async fn get_preview_jpeg(State(state): State<SharedStudioState>) -> impl IntoResponse {
@@ -215,7 +234,7 @@ async fn post_toggle_record(State(state): State<SharedStudioState>) -> impl Into
         let st = state.clone();
         tokio::task::spawn_blocking(move || {
             match job.complete(&std::sync::atomic::AtomicU32::new(0)) {
-                Ok(path) => st.lock().last_saved_file = Some(path.display().to_string()),
+                Ok(saved) => st.lock().last_saved_file = Some(saved.path.display().to_string()),
                 Err(err) => eprintln!("[HyperGSR] Could not save the recording: {err:#}"),
             }
         });
@@ -479,8 +498,8 @@ const STUDIO_WEB_HTML: &str = r#"<!DOCTYPE html>
       </label>
     </div>
     <div class="card">
-      <h3>4. Decompiled GSR v6.1.4 Inspector</h3>
-      <div id="reaSummary" style="font-size:12px; color:var(--muted); line-height:1.45;">Loading binary analysis...</div>
+      <h3>4. This computer</h3>
+      <div id="hardware" style="font-size:12px; color:var(--muted); line-height:1.45;">Loading...</div>
     </div>
   </div>
 </main>
@@ -567,14 +586,40 @@ async function exportShowcase() {
   document.getElementById('statusBadge').textContent = 'Rendering 60fps Showcase MP4...';
   await fetch('/api/export-showcase', { method: 'POST' });
 }
-fetch('/api/decompiled').then(r => r.json()).then(d => {
-  document.getElementById('reaSummary').innerHTML =
-    `<b>Binary:</b> gpu-screen-recorder v${d.gsr_version}<br/>` +
-    `<b>GPUs:</b> ${d.gpu_vendor} + ${d.nvidia_gpu_name}<br/>` +
-    `<b>Bug Found:</b> Hardcoded /var/lib/flatpak bridge path fixed in HyperGSR.<br/>` +
-    `<b>Upgrades:</b> O(1) Cursor Ring Buffer + 2D Spring Smoothing + Auto-Zoom.`;
+fetch('/api/report').then(r => r.json()).then(d => {
+  const gpus = d.gpus.map(g => g.name || [g.vendor, g.driver].filter(Boolean).join(' ')).join(', ');
+  document.getElementById('hardware').innerHTML =
+    `<b>GPUs:</b> ${gpus || 'unknown'}<br/>` +
+    `<b>Displays:</b> ${d.displays.join(', ') || 'unknown'}<br/>` +
+    `<b>Encoder:</b> ${d.encoder || 'none'}<br/>` +
+    `<b>FFmpeg:</b> ${d.ffmpeg || 'not found'}`;
 });
 </script>
 </body>
 </html>
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn other_websites_are_refused() {
+        let ask = |host: Option<&str>, origin: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            host.map(|h| headers.insert(header::HOST, h.parse().unwrap()));
+            origin.map(|o| headers.insert(header::ORIGIN, o.parse().unwrap()));
+            is_from_this_page(&headers, 7878)
+        };
+        assert!(ask(Some("127.0.0.1:7878"), None) && ask(Some("localhost:7878"), Some("http://localhost:7878")));
+        // A website posts to it, or another local page does.
+        for origin in ["https://evil.example", "null", "http://127.0.0.1:3000", "https://127.0.0.1:7878", "http://localhost:7878"] {
+            assert!(!ask(Some("127.0.0.1:7878"), Some(origin)), "{origin}");
+        }
+        // A website whose name points here.
+        for host in ["evil.example:7878", "127.0.0.1.evil.example:7878", "127.0.0.1", "127.0.0.1:80", ""] {
+            assert!(!ask(Some(host), None), "{host}");
+        }
+        assert!(!ask(Some("evil.example:7878"), Some("http://evil.example:7878")) && !ask(None, None));
+    }
+}

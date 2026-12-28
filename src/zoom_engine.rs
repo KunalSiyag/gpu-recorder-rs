@@ -14,25 +14,11 @@ pub enum AutoZoomMode {
     Manual,
 }
 
-impl AutoZoomMode {
-    pub fn label(&self) -> &'static str {
-        match self {
-            AutoZoomMode::ClickToZoom => "Click-to-Zoom (Cinematic)",
-            AutoZoomMode::SmartCursorFollow => "Auto + Combo (Hybrid)",
-            AutoZoomMode::TimelineKeyframes => "Timeline Keyframes (Studio)",
-            AutoZoomMode::Manual => "Combo Only (Manual Liberty)",
-        }
-    }
-}
-
 /// User-selectable or self-registered combination (mouse operation, modifier+click, gesture, or key)
 /// that triggers or toggles zoom on demand.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[derive(Default)]
 pub enum ZoomComboBinding {
-    /// Default: Quick Cursor Shake (⇄ wiggle) OR Middle-Click (Mouse 2) — works across all Wayland & X11 windows!
-    #[default]
-    ShakeOrMiddleClick,
     /// Middle Mouse Button (Wheel Click / Mouse 2)
     MiddleClick,
     /// Ctrl + Click (Left or Right Click while holding Ctrl)
@@ -43,9 +29,11 @@ pub enum ZoomComboBinding {
     DoubleClick,
     /// Side Mouse Button (Mouse 4 / Mouse 5)
     SideButton,
-    /// Quick Cursor Shake (wiggle mouse left-right twice anywhere on screen)
+    /// Quick Cursor Shake (wiggle mouse left-right twice anywhere on screen).
+    /// The default: people paste and close tabs with the middle button.
+    #[default]
     CursorShake,
-    /// Custom user-registered combo recorded via "🎯 Record Combo…" in the UI
+    /// Another button or key, alone or with others held, taken from the user
     Custom {
         ctrl: bool,
         alt: bool,
@@ -60,24 +48,22 @@ pub enum ZoomComboBinding {
     },
 }
 
-
 impl ZoomComboBinding {
+    /// What the user does, in the middle of a sentence.
     pub fn short_label(&self) -> String {
         match self {
-            ZoomComboBinding::ShakeOrMiddleClick => "⇄ Shake / Mid-Click".to_string(),
-            ZoomComboBinding::MiddleClick => "🖱️ Middle Click".to_string(),
-            ZoomComboBinding::CtrlClick => "⌃ Ctrl + Click".to_string(),
-            ZoomComboBinding::RightClick => "🖱️ Right Click".to_string(),
-            ZoomComboBinding::DoubleClick => "🖱️ Double Click".to_string(),
-            ZoomComboBinding::SideButton => "🖱️ Side Button".to_string(),
-            ZoomComboBinding::CursorShake => "⇄ Shake Cursor".to_string(),
-            ZoomComboBinding::Custom { label, .. } => format!("🎯 {label}"),
+            ZoomComboBinding::MiddleClick => "middle click".to_string(),
+            ZoomComboBinding::CtrlClick => "Ctrl + click".to_string(),
+            ZoomComboBinding::RightClick => "right click".to_string(),
+            ZoomComboBinding::DoubleClick => "double click".to_string(),
+            ZoomComboBinding::SideButton => "side button".to_string(),
+            ZoomComboBinding::CursorShake => "shaking the pointer".to_string(),
+            ZoomComboBinding::Custom { label, .. } => label.clone(),
         }
     }
 
     pub fn is_active(&self, c: &CursorSample) -> bool {
         match self {
-            ZoomComboBinding::ShakeOrMiddleClick => c.shake_gesture || c.middle_down,
             ZoomComboBinding::MiddleClick => c.middle_down,
             ZoomComboBinding::CtrlClick => c.ctrl_down && (c.left_down || c.right_down),
             ZoomComboBinding::RightClick => c.right_down,
@@ -138,17 +124,6 @@ pub enum ComboActionMode {
     StepCycle,
 }
 
-
-impl ComboActionMode {
-    pub fn label(&self) -> &'static str {
-        match self {
-            ComboActionMode::ToggleLock => "⇄ Toggle Lock",
-            ComboActionMode::HoldToZoom => "✋ Hold to Zoom",
-            ComboActionMode::StepCycle => "🪜 Step 1.8×/2.5×",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZoomKeyframe {
     pub id: u64,
@@ -160,7 +135,7 @@ pub struct ZoomKeyframe {
     pub label: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ZoomConfig {
     pub enabled: bool,
     pub mode: AutoZoomMode,
@@ -192,8 +167,20 @@ impl Default for ZoomConfig {
             hold_duration_ms: 1650,
             deadzone_radius: 0.065,
             motion_blur_strength: 0.35,
-            combo_binding: ZoomComboBinding::ShakeOrMiddleClick,
+            combo_binding: ZoomComboBinding::default(),
             combo_action: ComboActionMode::ToggleLock,
+        }
+    }
+}
+
+impl ZoomConfig {
+    /// The same choices for the camera of the saved video.
+    pub fn style(&self) -> crate::zoom_plan::Style {
+        crate::zoom_plan::Style {
+            zoom: self.target_zoom,
+            stiffness: self.spring_stiffness,
+            on_click: self.mode != AutoZoomMode::Manual,
+            on_rest: matches!(self.mode, AutoZoomMode::SmartCursorFollow | AutoZoomMode::TimelineKeyframes),
         }
     }
 }
@@ -255,6 +242,12 @@ pub struct ZoomEngine {
     pub manual_locked: bool,
     pub manual_zoom_level: f32,
     prev_combo_active: bool,
+    /// The combination `prev_combo_active` is about.
+    watched_combo: Option<ZoomComboBinding>,
+    /// The zoom is locked for as long as the combination is held.
+    held_by_combo: bool,
+    /// Toggled since the last step, perhaps by the press that it will see.
+    just_toggled: bool,
     hold_impulse_until_ms: u64,
 }
 
@@ -287,6 +280,9 @@ impl ZoomEngine {
             manual_locked: false,
             manual_zoom_level: 2.0,
             prev_combo_active: false,
+            watched_combo: None,
+            held_by_combo: false,
+            just_toggled: false,
             hold_impulse_until_ms: 0,
         };
         engine.seed_default_keyframes();
@@ -367,6 +363,12 @@ impl ZoomEngine {
 
     /// Directly toggle manual zoom lock IN / OUT at the current cursor position.
     pub fn toggle_manual_lock(&mut self, x: f32, y: f32, default_zoom: f32) -> bool {
+        // The recorder's window and `step` can both see one press.
+        if self.prev_combo_active {
+            return self.manual_locked;
+        }
+        self.just_toggled = true;
+        self.held_by_combo = false;
         self.manual_locked = !self.manual_locked;
         if self.manual_locked {
             self.manual_zoom_level = default_zoom.clamp(1.25, 3.5);
@@ -435,7 +437,13 @@ impl ZoomEngine {
 
         // 1. Evaluate user's Manual Zoom Combo (Mouse button / Modifier+Click / Shake Gesture / Custom Key)
         let combo_now = cfg.combo_binding.is_active(&cursor);
-        let combo_rising = combo_now && !self.prev_combo_active;
+        if self.watched_combo.as_ref() != Some(&cfg.combo_binding) {
+            // A key or button that was just chosen for this is still down.
+            self.prev_combo_active = combo_now && self.watched_combo.is_some();
+            self.watched_combo = Some(cfg.combo_binding.clone());
+        }
+        let combo_rising = combo_now && !self.prev_combo_active && !self.just_toggled;
+        self.just_toggled = false;
         self.prev_combo_active = combo_now;
 
         match cfg.combo_action {
@@ -462,12 +470,14 @@ impl ZoomEngine {
                         self.hold_impulse_until_ms = now_ms + 2200;
                     }
                     self.manual_locked = true;
+                    self.held_by_combo = true;
                     self.manual_zoom_level = cfg.target_zoom.clamp(1.25, 3.5);
                     if combo_rising {
                         self.target_x = cursor.smooth_x;
                         self.target_y = cursor.smooth_y;
                     }
-                } else if now_ms >= self.hold_impulse_until_ms && self.manual_locked {
+                } else if now_ms >= self.hold_impulse_until_ms && self.held_by_combo {
+                    self.held_by_combo = false;
                     self.manual_locked = false;
                     self.target_x = 0.5;
                     self.target_y = 0.5;
@@ -654,5 +664,52 @@ impl ZoomEngine {
             pan_vel_x: self.vel_x * cfg.motion_blur_strength,
             pan_vel_y: self.vel_y * cfg.motion_blur_strength,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_saved_video_zooms_the_way_that_was_chosen() {
+        let style = |mode| ZoomConfig { mode, target_zoom: 2.8, spring_stiffness: 38.0, ..Default::default() }.style();
+        let auto = style(AutoZoomMode::SmartCursorFollow);
+        assert_eq!((auto.zoom, auto.stiffness, auto.on_click, auto.on_rest), (2.8, 38.0, true, true));
+        let clicks = style(AutoZoomMode::ClickToZoom);
+        assert!(clicks.on_click && !clicks.on_rest);
+        let by_hand = style(AutoZoomMode::Manual);
+        assert!(!by_hand.on_click && !by_hand.on_rest);
+    }
+
+    #[test]
+    fn one_press_toggles_the_lock_once() {
+        let with = |combo_binding, combo_action| ZoomConfig { combo_binding, combo_action, ..Default::default() };
+        let toggle = with(ZoomComboBinding::MiddleClick, ComboActionMode::ToggleLock);
+        let mut engine = ZoomEngine::new();
+        let mut now = 0;
+        let mut look = |engine: &mut ZoomEngine, middle_down: bool, cfg: &ZoomConfig| {
+            now += 16;
+            engine.step(now, CursorSample { middle_down, ..Default::default() }, false, 0, cfg);
+            engine.manual_locked
+        };
+        // Chosen while it is held down, it waits for the next press.
+        assert!(!look(&mut engine, true, &with(ZoomComboBinding::DoubleClick, ComboActionMode::ToggleLock)));
+        assert!(!look(&mut engine, true, &toggle) && !look(&mut engine, false, &toggle));
+        // A press on the recorder's window comes in twice: there first ...
+        assert!(engine.toggle_manual_lock(0.5, 0.5, 2.0));
+        assert!(look(&mut engine, true, &toggle) && look(&mut engine, false, &toggle));
+        // ... or here first.
+        assert!(!look(&mut engine, true, &toggle));
+        assert!(!engine.toggle_manual_lock(0.5, 0.5, 2.0));
+        assert!(!look(&mut engine, false, &toggle));
+        // Two clicks on the island are two, even between two looks.
+        assert!(engine.toggle_manual_lock(0.5, 0.5, 2.0) && !engine.toggle_manual_lock(0.5, 0.5, 2.0));
+
+        let hold = with(ZoomComboBinding::MiddleClick, ComboActionMode::HoldToZoom);
+        assert!(!look(&mut engine, false, &hold));
+        assert!(look(&mut engine, true, &hold) && !look(&mut engine, false, &hold), "only while it is held");
+        assert!(engine.toggle_manual_lock(0.5, 0.5, 2.0));
+        assert!(look(&mut engine, false, &hold) && look(&mut engine, false, &hold), "locked with the button");
     }
 }

@@ -30,6 +30,18 @@ const ICONS: &[(&str, &[u8])] = &[
 /// widget's text color in every theme and state.
 const SYMBOLIC_ICONS: &[(&str, &[u8])] = &[
     (
+        "hgsr-agent-symbolic.svg",
+        include_bytes!("../assets/icons/hgsr-agent-symbolic.svg"),
+    ),
+    (
+        "hgsr-retake-symbolic.svg",
+        include_bytes!("../assets/icons/hgsr-retake-symbolic.svg"),
+    ),
+    (
+        "hgsr-person-symbolic.svg",
+        include_bytes!("../assets/icons/hgsr-person-symbolic.svg"),
+    ),
+    (
         "hgsr-area-symbolic.svg",
         include_bytes!("../assets/icons/hgsr-area-symbolic.svg"),
     ),
@@ -50,10 +62,6 @@ const SYMBOLIC_ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/hgsr-audio-system-symbolic.svg"),
     ),
     (
-        "hgsr-camera-symbolic.svg",
-        include_bytes!("../assets/icons/hgsr-camera-symbolic.svg"),
-    ),
-    (
         "hgsr-check-symbolic.svg",
         include_bytes!("../assets/icons/hgsr-check-symbolic.svg"),
     ),
@@ -68,6 +76,10 @@ const SYMBOLIC_ICONS: &[(&str, &[u8])] = &[
     (
         "hgsr-ctrl-click-symbolic.svg",
         include_bytes!("../assets/icons/hgsr-ctrl-click-symbolic.svg"),
+    ),
+    (
+        "hgsr-cut-symbolic.svg",
+        include_bytes!("../assets/icons/hgsr-cut-symbolic.svg"),
     ),
     (
         "hgsr-cursor-symbolic.svg",
@@ -98,10 +110,6 @@ const SYMBOLIC_ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/hgsr-lock-symbolic.svg"),
     ),
     (
-        "hgsr-moon-symbolic.svg",
-        include_bytes!("../assets/icons/hgsr-moon-symbolic.svg"),
-    ),
-    (
         "hgsr-mouse-symbolic.svg",
         include_bytes!("../assets/icons/hgsr-mouse-symbolic.svg"),
     ),
@@ -114,12 +122,12 @@ const SYMBOLIC_ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/hgsr-play-symbolic.svg"),
     ),
     (
-        "hgsr-pulse-symbolic.svg",
-        include_bytes!("../assets/icons/hgsr-pulse-symbolic.svg"),
-    ),
-    (
         "hgsr-record-symbolic.svg",
         include_bytes!("../assets/icons/hgsr-record-symbolic.svg"),
+    ),
+    (
+        "hgsr-redo-symbolic.svg",
+        include_bytes!("../assets/icons/hgsr-redo-symbolic.svg"),
     ),
     (
         "hgsr-replay-symbolic.svg",
@@ -138,20 +146,16 @@ const SYMBOLIC_ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/hgsr-shortcut-symbolic.svg"),
     ),
     (
-        "hgsr-sun-symbolic.svg",
-        include_bytes!("../assets/icons/hgsr-sun-symbolic.svg"),
-    ),
-    (
         "hgsr-timer-symbolic.svg",
         include_bytes!("../assets/icons/hgsr-timer-symbolic.svg"),
     ),
     (
-        "hgsr-toggle-symbolic.svg",
-        include_bytes!("../assets/icons/hgsr-toggle-symbolic.svg"),
-    ),
-    (
         "hgsr-trim-symbolic.svg",
         include_bytes!("../assets/icons/hgsr-trim-symbolic.svg"),
+    ),
+    (
+        "hgsr-undo-symbolic.svg",
+        include_bytes!("../assets/icons/hgsr-undo-symbolic.svg"),
     ),
     (
         "hgsr-webcam-symbolic.svg",
@@ -164,6 +168,10 @@ const SYMBOLIC_ICONS: &[(&str, &[u8])] = &[
     (
         "hgsr-window-symbolic.svg",
         include_bytes!("../assets/icons/hgsr-window-symbolic.svg"),
+    ),
+    (
+        "hgsr-zoom-symbolic.svg",
+        include_bytes!("../assets/icons/hgsr-zoom-symbolic.svg"),
     ),
 ];
 

@@ -22,6 +22,8 @@ use std::rc::Rc;
 struct Selection {
     start: Option<(f64, f64)>,
     end: (f64, f64),
+    /// The last one was too small to record.
+    refused: bool,
 }
 
 impl Selection {
@@ -30,6 +32,11 @@ impl Selection {
         let (ex, ey) = self.end;
         Some((sx.min(ex), sy.min(ey), (ex - sx).abs(), (ey - sy).abs()))
     }
+}
+
+thread_local! {
+    /// The picker, while it is open.
+    static PICKER: glib::WeakRef<ApplicationWindow> = glib::WeakRef::new();
 }
 
 type ScreenshotDone = Box<dyn FnOnce(Option<PathBuf>)>;
@@ -140,6 +147,18 @@ fn place_overlay(window: &ApplicationWindow) {
     }
 }
 
+/// Whether somebody is choosing an area right now.
+pub fn is_open() -> bool {
+    PICKER.with(glib::WeakRef::upgrade).is_some_and(|w| w.is_visible())
+}
+
+/// Gives up on an area, so that the app can end.
+pub fn cancel() {
+    if let Some(window) = PICKER.with(glib::WeakRef::upgrade) {
+        window.close();
+    }
+}
+
 /// Opens the overlay; `on_done` receives the region, or `None` when the user
 /// cancels with Esc or a right click.
 pub fn select_region(app: &Application, on_done: impl Fn(Option<Region>) + 'static) {
@@ -169,6 +188,7 @@ fn open_overlay(app: &Application, backdrop: Option<ImageSurface>, on_done: impl
     area.set_vexpand(true);
     area.set_cursor_from_name(Some("crosshair"));
     window.set_child(Some(&area));
+    PICKER.with(|p| p.set(Some(&window)));
 
     let sel = Rc::new(RefCell::new(Selection::default()));
     let finished = Rc::new(Cell::new(false));
@@ -241,7 +261,11 @@ fn open_overlay(app: &Application, backdrop: Option<ImageSurface>, on_done: impl
                 }
             }
 
-            let hint = "Drag to select the area to record   ·   Esc to cancel";
+            let hint = if sel.refused {
+                "That is too small to record. Drag a larger area   ·   Esc to cancel"
+            } else {
+                "Drag to select the area to record   ·   Esc to cancel"
+            };
             cr.select_font_face("sans-serif", gtk4::cairo::FontSlant::Normal, gtk4::cairo::FontWeight::Bold);
             cr.set_font_size(14.0);
             if let Ok(ext) = cr.text_extents(hint) {
@@ -266,6 +290,7 @@ fn open_overlay(app: &Application, backdrop: Option<ImageSurface>, on_done: impl
             let mut s = sel.borrow_mut();
             s.start = Some((x, y));
             s.end = (x, y);
+            s.refused = false;
             area.queue_draw();
         });
     }
@@ -286,24 +311,18 @@ fn open_overlay(app: &Application, backdrop: Option<ImageSurface>, on_done: impl
         let area_ref = area.clone();
         let finish = finish.clone();
         drag.connect_drag_end(move |_, _, _| {
-            let rect = sel.borrow().rect();
+            let Some((x, y, rw, rh)) = sel.borrow().rect() else { return };
             let (w, h) = (area_ref.width().max(1) as f64, area_ref.height().max(1) as f64);
-            match rect {
-                // A click without a drag is not a selection; let the user try again.
-                Some((_, _, rw, rh)) if rw < 16.0 || rh < 16.0 => {
-                    sel.borrow_mut().start = None;
+            let region = Region { x: (x / w) as f32, y: (y / h) as f32, w: (rw / w) as f32, h: (rh / h) as f32 };
+            match region.normalized().filter(|_| rw >= 16.0 && rh >= 16.0) {
+                Some(region) => finish(Some(region)),
+                // Let the user try again. A click without a drag needs no word.
+                None => {
+                    let mut s = sel.borrow_mut();
+                    s.start = None;
+                    s.refused = rw.max(rh) >= 16.0;
                     area_ref.queue_draw();
                 }
-                Some((x, y, rw, rh)) => finish(
-                    Region {
-                        x: (x / w) as f32,
-                        y: (y / h) as f32,
-                        w: (rw / w) as f32,
-                        h: (rh / h) as f32,
-                    }
-                    .normalized(),
-                ),
-                None => {}
             }
         });
     }

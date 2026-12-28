@@ -7,6 +7,7 @@ use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
@@ -61,7 +62,7 @@ impl HardwareEncoderBackend {
 }
 
 /// Recorded cursor & zoom keyframe sample during a live zero-copy GPU recording session
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct RecordedZoomEvent {
     pub timestamp_sec: f32,
     pub center_x: f32,
@@ -78,6 +79,40 @@ pub struct RecordedZoomEvent {
     /// The cursor was on a different display than the one being recorded.
     #[serde(default)]
     pub off_capture: bool,
+    /// The cursor was on the recorder's own window, to pause or stop.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_recorder: bool,
+}
+
+impl RecordedZoomEvent {
+    /// Whether nothing happened between `earlier` and this one. The live
+    /// camera's own movement does not count, except where the user leads it.
+    fn repeats(&self, earlier: &Self) -> bool {
+        let still = |e: &Self| Self {
+            timestamp_sec: 0.0,
+            center_x: 0.0,
+            center_y: 0.0,
+            zoom: if e.manual_lock { e.zoom } else { 0.0 },
+            ..*e
+        };
+        !self.clicked && still(self) == still(earlier)
+    }
+}
+
+/// Adds `event` to `log`. A pointer rests most of the time: of each rest,
+/// only the first and last moment are kept.
+fn log_zoom_event(log: &mut Vec<RecordedZoomEvent>, event: RecordedZoomEvent) {
+    if let [.., before, last] = log.as_mut_slice() {
+        if last.repeats(before) && event.repeats(last) {
+            *last = event;
+            return;
+        }
+        // Hours of constant movement at 60 Hz are thinned out.
+        if log.len() >= 600_000 && !event.clicked && event.timestamp_sec - log[log.len() - 1].timestamp_sec < 0.25 {
+            return;
+        }
+    }
+    log.push(event);
 }
 
 /// Whether a cursor on a `cursor_output`-sized display can be on the captured
@@ -88,6 +123,24 @@ pub fn cursor_on_capture(capture: (u32, u32), cursor_output: (f32, f32)) -> bool
     let same = |a: f32, b: f32| (a - b).abs() <= 2.0;
     (same(w, cursor_output.0) && same(h, cursor_output.1))
         || (same(w, cursor_output.1) && same(h, cursor_output.0))
+}
+
+/// How many displays that are on can have `size`: with more than one, nobody
+/// knows which of them the cursor is on.
+pub fn displays_of((w, h): (u32, u32)) -> usize {
+    displays_in(Path::new("/sys/class/drm"), [format!("{w}x{h}"), format!("{h}x{w}")])
+}
+
+fn displays_in(outputs: &Path, sizes: [String; 2]) -> usize {
+    let read = |file: PathBuf| std::fs::read_to_string(file).unwrap_or_default();
+    std::fs::read_dir(outputs)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|out| read(out.join("enabled")).trim() == "enabled")
+        .filter(|out| read(out.join("modes")).lines().any(|mode| sizes.iter().any(|s| s == mode)))
+        .count()
 }
 
 pub enum RecordingEngineKind {
@@ -119,8 +172,8 @@ pub struct CaptureStatus {
     pub error: Option<String>,
     /// FFmpeg's pid, which is also its process group.
     pub encoder_pid: Option<i32>,
-    /// Since when no new image arrived, and the video time of the last one.
-    pub stalled: Option<(Instant, f64)>,
+    /// Since when the helper says that no new image arrives.
+    pub stalled: Option<Instant>,
     /// The stream went away mid-recording: the video time worth keeping, and why.
     pub lost: Option<(f64, String)>,
 }
@@ -186,8 +239,12 @@ pub struct FinishedCapture {
     pub zoom_events: Vec<RecordedZoomEvent>,
     /// Set when the helper reported a failure or exited abnormally.
     pub error: Option<String>,
-    /// Video time after which the capture only repeats a frozen frame.
+    /// Video time at which the screen share broke off, if it did. Whatever the
+    /// file has after it belongs to no recording.
     pub keep_sec: Option<f64>,
+    /// How long it went on by the clock. FFmpeg takes a spot that the disk
+    /// cannot read for the end of the file.
+    pub recorded_sec: Option<f64>,
     /// The cursor, when it was recorded beside the video.
     pub cursor: Option<crate::cursor_track::CursorTrack>,
     /// Video-time ranges to leave out: the countdown and pauses.
@@ -210,7 +267,7 @@ pub struct ActiveEncoderSession {
     pub fps: u32,
     pub zoom_events: Vec<RecordedZoomEvent>,
     /// Set when the recorder itself ended a capture whose stream froze.
-    interrupted: Option<(f64, String)>,
+    interrupted: Option<String>,
     /// Where the helper writes the cursor, in studio-cursor mode.
     cursor_track: Option<PathBuf>,
 }
@@ -222,15 +279,17 @@ fn apply_helper_line(st: &mut CaptureStatus, line: &str) {
         let num = |i: usize| fields.get(i).and_then(|v| v.parse::<u32>().ok());
         st.size = num(0).zip(num(1));
         st.ready_mono = fields.get(2).and_then(|v| v.parse::<u64>().ok()).map(|ns| ns as f64 / 1e9);
-        st.ready_at.get_or_insert_with(Instant::now);
+        // The line comes after video time zero: once FFmpeg took the first frame.
+        let since = st.ready_mono.map_or(0.0, |zero| crate::webcam::monotonic_now() - zero);
+        let since = Duration::try_from_secs_f64(since).ok().filter(|d| d.as_secs() < 60).unwrap_or_default();
+        let now = Instant::now();
+        st.ready_at.get_or_insert(now.checked_sub(since).unwrap_or(now));
     } else if let Some(msg) = line.strip_prefix("ERROR ") {
         st.error.get_or_insert_with(|| msg.to_string());
     } else if let Some(pid) = line.strip_prefix("ENCODER ") {
         st.encoder_pid = pid.trim().parse().ok().filter(|&p: &i32| p > 0);
-    } else if let Some(sec) = line.strip_prefix("STALLED ") {
-        if let Ok(sec) = sec.trim().parse::<f64>() {
-            st.stalled = Some((Instant::now(), sec));
-        }
+    } else if line.starts_with("STALLED ") {
+        st.stalled = Some(Instant::now());
     } else if line == "FLOWING" {
         st.stalled = None;
     } else if let Some(rest) = line.strip_prefix("LOST ") {
@@ -303,9 +362,12 @@ impl ActiveEncoderSession {
             options.region,
             target,
         ));
+        // It ends with its input, and not with a Ctrl+C in the terminal, which
+        // would look as if it had failed.
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(capture_log());
+            .stderr(capture_log())
+            .process_group(0);
 
         let mut child = cmd
             .spawn()
@@ -336,6 +398,14 @@ impl ActiveEncoderSession {
         })
     }
 
+    /// CLOCK_MONOTONIC time of video time zero, once capture is running.
+    pub fn zero(&self) -> Option<f64> {
+        match &self.kind {
+            RecordingEngineKind::ZeroCopyGsr { status, .. } => status.lock().ready_mono,
+            RecordingEngineKind::FfmpegPipe { .. } => None,
+        }
+    }
+
     /// When the first frame reached the encoder, once capture is running.
     pub fn ready_at(&self) -> Option<Instant> {
         match &self.kind {
@@ -355,21 +425,21 @@ impl ActiveEncoderSession {
             let _ = reader.join();
         }
         let st = status.lock();
-        if let Some((_, reason)) = self.interrupted.as_ref().or(st.lost.as_ref()) {
+        if let Some(reason) = self.interrupted.as_ref().or(st.lost.as_ref().map(|l| &l.1)) {
             if st.ready_at.is_some() && st.error.is_none() {
-                return Some(CaptureExit::Interrupted(reason.clone()));
+                return Some(CaptureExit::Interrupted(explain(reason, &self.output_path)));
             }
         }
         Some(CaptureExit::Failed(match (&st.error, st.ready_at) {
-            (Some(msg), _) => msg.clone(),
+            (Some(msg), _) => explain(msg, &self.output_path),
             (None, None) if exit.success() => "screen sharing was cancelled".to_string(),
             (None, _) => format!("the capture process stopped unexpectedly ({exit})"),
         }))
     }
 
-    /// Since when the stream has sent no new image, and the video time of
-    /// the last one. A still screen stalls too.
-    pub fn stalled(&self) -> Option<(Instant, f64)> {
+    /// Since when the stream has sent no new image, as the helper says after
+    /// a while. A still screen stalls too.
+    pub fn stalled(&self) -> Option<Instant> {
         match &self.kind {
             RecordingEngineKind::ZeroCopyGsr { status, .. } => status.lock().stalled,
             RecordingEngineKind::FfmpegPipe { .. } => None,
@@ -377,12 +447,13 @@ impl ActiveEncoderSession {
     }
 
     /// Ends a capture whose stream has frozen; [`Self::poll_exit`] then
-    /// reports it as interrupted, keeping the video up to `keep_sec`.
-    pub fn interrupt(&mut self, keep_sec: f64, reason: &str) {
+    /// reports it as interrupted. The still picture stays in the video: the
+    /// voice and the camera went on.
+    pub fn interrupt(&mut self, reason: &str) {
         if self.interrupted.is_some() {
             return;
         }
-        self.interrupted = Some((keep_sec, reason.to_string()));
+        self.interrupted = Some(reason.to_string());
         if let RecordingEngineKind::ZeroCopyGsr { stdin, .. } = &mut self.kind {
             drop(stdin.take());
         }
@@ -490,7 +561,7 @@ impl ActiveEncoderSession {
         let fps_arg = fps.to_string();
 
         let try_spawn = |backend: HardwareEncoderBackend| -> Result<Child> {
-            let mut cmd = Command::new("ffmpeg");
+            let mut cmd = crate::ffmpeg::command();
             cmd.args([
                 "-y",
                 "-hide_banner",
@@ -588,49 +659,9 @@ impl ActiveEncoderSession {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_zoom_telemetry(
-        &mut self,
-        t_sec: f32,
-        cx: f32,
-        cy: f32,
-        zoom: f32,
-        cursor_x: f32,
-        cursor_y: f32,
-        clicked: bool,
-        manual_lock: bool,
-        off_capture: bool,
-    ) {
+    pub fn record_zoom_telemetry(&mut self, event: RecordedZoomEvent) {
         self.frames_written += 1;
-        let should_push = clicked
-            || self
-                .zoom_events
-                .last()
-                .map(|last| {
-                    last.manual_lock != manual_lock
-                        || last.off_capture != off_capture
-                        || (t_sec - last.timestamp_sec) >= 0.015
-                })
-                .unwrap_or(true);
-        // About 3 hours of telemetry at 60 Hz before samples are thinned out.
-        let thinned = self.zoom_events.len() >= 600_000
-            && self
-                .zoom_events
-                .last()
-                .is_some_and(|last| t_sec - last.timestamp_sec < 0.25);
-        if should_push && !thinned {
-            self.zoom_events.push(RecordedZoomEvent {
-                timestamp_sec: t_sec,
-                center_x: cx,
-                center_y: cy,
-                zoom,
-                cursor_x,
-                cursor_y,
-                clicked,
-                manual_lock,
-                off_capture,
-            });
-        }
+        log_zoom_event(&mut self.zoom_events, event);
     }
 
     /// Raw size of the captured stream (a whole monitor for screen and area
@@ -671,7 +702,8 @@ impl ActiveEncoderSession {
     pub fn finish_capture(mut self) -> FinishedCapture {
         let mut error = None;
         let mut clock = Vec::new();
-        let mut keep_sec = self.interrupted.as_ref().map(|(sec, _)| *sec);
+        let (mut keep_sec, mut recorded_sec) = (None, None);
+        let end = crate::webcam::monotonic_now();
         match self.kind {
             RecordingEngineKind::ZeroCopyGsr {
                 ref mut child,
@@ -695,14 +727,21 @@ impl ActiveEncoderSession {
                     reap_orphaned_encoder(pid);
                 }
                 let st = status.lock();
-                error = st.error.clone();
+                if st.error.iter().chain(lost.iter().map(|l| &l.1)).any(|why| why.contains(ENCODER)) {
+                    crate::ffmpeg::probe_again();
+                }
+                error = st.error.as_ref().map(|msg| explain(msg, &self.output_path));
                 if error.is_none() && st.ready_at.is_none() {
                     error = Some("no frames were captured".to_string());
                 } else if error.is_none() && !helper_clean {
                     error = Some("the capture process did not exit cleanly".to_string());
                 }
-                if let Some((sec, _)) = lost {
-                    keep_sec = Some(keep_sec.map_or(sec, |k| k.min(sec)));
+                if error.is_some() || lost.is_some() {
+                    let _ = crate::ffmpeg::drop_torn_end(&self.output_path);
+                }
+                keep_sec = lost.map(|l| l.0);
+                if error.is_none() {
+                    recorded_sec = keep_sec.or(st.ready_mono.map(|zero| end - zero));
                 }
                 clock.extend(st.ready_mono.map(|zero| crate::webcam::ClockSpan {
                     shift: 0.0,
@@ -718,10 +757,9 @@ impl ActiveEncoderSession {
                 let _ = child.wait();
             }
         }
+        // The track stays beside the capture until the video is saved.
         let cursor = self.cursor_track.and_then(|track| {
-            let loaded = crate::cursor_track::CursorTrack::load(&track);
-            let _ = std::fs::remove_file(&track);
-            loaded
+            crate::cursor_track::CursorTrack::load(&track)
                 .map_err(|err| eprintln!("[HyperGSR] cursor track unusable: {err:#}"))
                 .ok()
         });
@@ -730,6 +768,7 @@ impl ActiveEncoderSession {
             zoom_events: self.zoom_events,
             error,
             keep_sec,
+            recorded_sec,
             cursor,
             cuts: Vec::new(),
             clock,
@@ -739,6 +778,23 @@ impl ActiveEncoderSession {
     pub fn finish(self) -> Result<(PathBuf, Vec<RecordedZoomEvent>)> {
         let done = self.finish_capture();
         Ok((done.path, done.zoom_events))
+    }
+}
+
+/// How the helper names FFmpeg's video encoder when it reports a problem.
+const ENCODER: &str = "the video encoder";
+/// And how it says that the sound no longer fits the picture.
+pub const SLEPT: &str = "the computer slept";
+
+/// What to tell the user when the helper reports `problem` for a recording to
+/// `output`.
+fn explain(problem: &str, output: &Path) -> String {
+    if !problem.contains(ENCODER) {
+        problem.to_string()
+    } else if output.parent().and_then(crate::journal::free_space).is_some_and(|bytes| bytes < 16 << 20) {
+        "the disk is full".to_string()
+    } else {
+        format!("{problem}; try again")
     }
 }
 
@@ -799,260 +855,6 @@ fn capture_log() -> Stdio {
         }
         Err(_) => Stdio::null(),
     }
-}
-
-/// Builds a Screen Studio-grade, C2-continuous 60.000 Hz camera trajectory `(center_x, center_y, zoom)`
-/// from recorded telemetry events.
-/// - Enforces bounded zoom hold durations (~1.75s max per focus cluster) so the video NEVER stays stuck zoomed in.
-/// - Returns smoothly to `1.0x` wide view during fast cursor travel or idle reading periods.
-/// - Integrates a dual-stage critically-damped spring at 240 Hz (4x sub-stepping per 60fps frame)
-///   for completely kink-free, cinema-grade motion.
-pub fn build_smooth_60fps_camera_frames(
-    events: &[RecordedZoomEvent],
-    total_frames: usize,
-) -> Vec<(f32, f32, f32)> {
-    if events.is_empty() {
-        return vec![(0.5, 0.5, 1.0); total_frames];
-    }
-
-    let peak_zoom = events
-        .iter()
-        .map(|e| e.zoom)
-        .fold(1.0f32, f32::max)
-        .clamp(1.75, 2.50);
-
-    // Step 1: Resample cursor position & click/zoom intent at exact 60.000 Hz
-    let mut raw_cx = vec![0.5f32; total_frames];
-    let mut raw_cy = vec![0.5f32; total_frames];
-    let mut rec_z = vec![1.0f32; total_frames];
-    let mut rec_click = vec![false; total_frames];
-    let mut rec_manual = vec![false; total_frames];
-
-    for f in 0..total_frames {
-        let t = f as f32 / 60.0;
-        let (cx, cy, z) = sample_trajectory(events, t);
-        raw_cx[f] = cx;
-        raw_cy[f] = cy;
-        rec_z[f] = z;
-    }
-    for (idx_ev, ev) in events.iter().enumerate() {
-        let idx = ((ev.timestamp_sec * 60.0).round() as usize).min(total_frames.saturating_sub(1));
-        if ev.clicked {
-            rec_click[idx] = true;
-        }
-        if ev.manual_lock {
-            let next_t = events
-                .get(idx_ev + 1)
-                .map(|n| n.timestamp_sec)
-                .unwrap_or(ev.timestamp_sec + 0.02);
-            let end_idx = ((next_t * 60.0).ceil() as usize).min(total_frames.saturating_sub(1));
-            if idx <= end_idx {
-                rec_manual[idx..=end_idx].fill(true);
-            }
-        }
-    }
-
-    // Step 2: Hybrid Manual Liberty + Screen Studio Segment Planner
-    // - Whenever `rec_manual[f]` is true (user triggered their Manual Zoom Combo / Lock / Wheel),
-    //   the camera honors the user's exact zoom duration and depth without cutting it off!
-    // - Whenever `rec_manual[f]` is false, automatic zoom segments hold for at most ~105 frames (1.75s)
-    //   and return cleanly to 1.0x wide view.
-    let mut target_z = vec![1.0f32; total_frames];
-    let mut target_x = vec![0.5f32; total_frames];
-    let mut target_y = vec![0.5f32; total_frames];
-
-    let mut hold_remaining: usize = 0;
-    let mut cooldown_remaining: usize = 20; // Start first 0.33s at 1.0x wide view
-    let mut anchor_x = raw_cx[0];
-    let mut anchor_y = raw_cy[0];
-    let mut prev_rec_high = false;
-    let mut prev_manual = false;
-    let mut settle_counter: usize = 0;
-    let mut traveled_since_last = true;
-
-    for f in 0..total_frames {
-        let cx = raw_cx[f];
-        let cy = raw_cy[f];
-
-        if rec_manual[f] {
-            if !prev_manual {
-                anchor_x = cx;
-                anchor_y = cy;
-            }
-            prev_manual = true;
-            hold_remaining = 0;
-            let dx = cx - anchor_x;
-            let dy = cy - anchor_y;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let deadzone = 0.045;
-            if dist > deadzone {
-                let pull = (dist - deadzone) / dist;
-                anchor_x += dx * pull * 0.28;
-                anchor_y += dy * pull * 0.28;
-            }
-            target_z[f] = rec_z[f].max(peak_zoom).clamp(1.25, 3.5);
-            target_x[f] = anchor_x;
-            target_y[f] = anchor_y;
-            continue;
-        }
-        prev_manual = false;
-
-        // Compute cursor speed over a 6-frame (100ms) window
-        let prev_f = f.saturating_sub(6);
-        let dt_win = ((f - prev_f).max(1) as f32) / 60.0;
-        let speed = ((cx - raw_cx[prev_f]).powi(2) + (cy - raw_cy[prev_f]).powi(2)).sqrt() / dt_win;
-
-        let dist_from_anchor = ((cx - anchor_x).powi(2) + (cy - anchor_y).powi(2)).sqrt();
-        if dist_from_anchor > 0.14 || speed > 0.55 {
-            traveled_since_last = true;
-        }
-
-        if speed < 0.25 {
-            settle_counter += 1;
-        } else {
-            settle_counter = 0;
-        }
-
-        let rec_rising_edge = rec_z[f] > 1.25 && !prev_rec_high;
-        prev_rec_high = rec_z[f] > 1.25;
-
-        // Trigger a bounded 1.75s zoom segment on:
-        // 1. Explicit click
-        // 2. Rising edge of live zoom trigger
-        // 3. Glide-and-settle to a new UI region (settle for 16 frames = 260ms after traveling)
-        let settle_trigger = traveled_since_last && settle_counter == 16;
-
-        cooldown_remaining = cooldown_remaining.saturating_sub(1);
-
-        if (rec_click[f] || rec_rising_edge || settle_trigger) && cooldown_remaining == 0 && hold_remaining == 0 {
-            hold_remaining = 105; // 1.75 seconds hold at 60fps
-            traveled_since_last = false;
-            anchor_x = cx;
-            anchor_y = cy;
-        } else if rec_click[f] && hold_remaining > 0 {
-            // Clicking while already zoomed in extends hold by 1.2s around the new click
-            hold_remaining = hold_remaining.max(72);
-            anchor_x = cx;
-            anchor_y = cy;
-        }
-
-        // Fast cross-screen travel immediately releases zoom back to 1.0x wide view
-        if speed > 0.85 && hold_remaining > 0 {
-            hold_remaining = 0;
-            cooldown_remaining = 36; // 0.6s cooldown
-        }
-
-        // Always zoom out to 1.0x for the final 0.45s of the video
-        if f + 27 >= total_frames {
-            hold_remaining = 0;
-        }
-
-        if hold_remaining > 0 {
-            hold_remaining -= 1;
-            if hold_remaining == 0 {
-                cooldown_remaining = 54; // 0.9s wide-view breather before next auto-zoom
-            }
-            // Deadzone-filtered focal anchor so small mouse wiggles don't shake the camera
-            let dx = cx - anchor_x;
-            let dy = cy - anchor_y;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let deadzone = 0.055;
-            if dist > deadzone {
-                let pull = (dist - deadzone) / dist;
-                anchor_x += dx * pull * 0.22;
-                anchor_y += dy * pull * 0.22;
-            }
-            target_z[f] = peak_zoom;
-            target_x[f] = anchor_x;
-            target_y[f] = anchor_y;
-        } else {
-            target_z[f] = 1.0;
-            target_x[f] = 0.5;
-            target_y[f] = 0.5;
-        }
-    }
-
-    // Step 3: 240 Hz (4x sub-stepped) Critically-Damped Spring Integration
-    // Produces a C2-continuous trajectory with zero velocity corners.
-    let mut out = Vec::with_capacity(total_frames);
-    let mut cam_x = 0.5f32;
-    let mut cam_y = 0.5f32;
-    let mut cam_z = 1.0f32;
-    let mut vx = 0.0f32;
-    let mut vy = 0.0f32;
-    let mut vz = 0.0f32;
-
-    // Natural frequency omega = 5.2 rad/s (k = 27.0) gives a silky ~0.55s Screen Studio ease-in/out
-    let k_z = 28.0f32;
-    let c_z = 2.0 * k_z.sqrt();
-    let k_xy = 24.0f32;
-    let c_xy = 2.0 * k_xy.sqrt();
-    let dt_sub = 1.0f32 / 240.0f32;
-
-    for f in 0..total_frames {
-        let tx = target_x[f];
-        let ty = target_y[f];
-        let tz = target_z[f];
-
-        for _ in 0..4 {
-            let ax = -k_xy * (cam_x - tx) - c_xy * vx;
-            let ay = -k_xy * (cam_y - ty) - c_xy * vy;
-            let az = -k_z * (cam_z - tz) - c_z * vz;
-
-            vx += ax * dt_sub;
-            vy += ay * dt_sub;
-            vz += az * dt_sub;
-
-            cam_x += vx * dt_sub;
-            cam_y += vy * dt_sub;
-            cam_z = (cam_z + vz * dt_sub).clamp(1.0, 3.5);
-        }
-
-        out.push((cam_x.clamp(0.0, 1.0), cam_y.clamp(0.0, 1.0), cam_z));
-    }
-
-    out
-}
-
-fn sample_trajectory(events: &[RecordedZoomEvent], t_sec: f32) -> (f32, f32, f32) {
-    if events.is_empty() {
-        return (0.5, 0.5, 1.0);
-    }
-    let get_xy = |e: &RecordedZoomEvent| -> (f32, f32) {
-        if e.cursor_x > 0.001 || e.cursor_y > 0.001 {
-            (e.cursor_x, e.cursor_y)
-        } else {
-            (e.center_x, e.center_y)
-        }
-    };
-    if t_sec <= events[0].timestamp_sec {
-        let (x, y) = get_xy(&events[0]);
-        return (x, y, events[0].zoom);
-    }
-    let last = &events[events.len() - 1];
-    if t_sec >= last.timestamp_sec {
-        let (x, y) = get_xy(last);
-        return (x, y, last.zoom);
-    }
-    for win in events.windows(2) {
-        let a = &win[0];
-        let b = &win[1];
-        if t_sec >= a.timestamp_sec && t_sec <= b.timestamp_sec {
-            let span = (b.timestamp_sec - a.timestamp_sec).max(0.0001);
-            let u = ((t_sec - a.timestamp_sec) / span).clamp(0.0, 1.0);
-            // Smoothstep interpolation between telemetry samples to eliminate piecewise-linear kinks
-            let s = u * u * (3.0 - 2.0 * u);
-            let (ax, ay) = get_xy(a);
-            let (bx, by) = get_xy(b);
-            return (
-                ax + (bx - ax) * s,
-                ay + (by - ay) * s,
-                a.zoom + (b.zoom - a.zoom) * s,
-            );
-        }
-    }
-    let (x, y) = get_xy(last);
-    (x, y, last.zoom)
 }
 
 /// Renders a complete, self-contained Studio Demo MP4 showcasing cursor smoothing,
@@ -1165,19 +967,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn displays_of_one_size_are_counted_while_they_are_on() {
+        let dir = std::env::temp_dir().join(format!("hypergsr-drm-{}", std::process::id()));
+        for (name, enabled, modes) in [
+            ("card1-eDP-1", "enabled", "1920x1080\n1280x720\n"),
+            ("card1-HDMI-A-1", "enabled", "3840x2160\n1920x1080\n"),
+            ("card1-DP-1", "disabled", "1920x1080\n"),
+            ("card1-DP-2", "enabled", "1080x1920\n"),
+        ] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join("enabled"), format!("{enabled}\n")).unwrap();
+            std::fs::write(dir.join(name).join("modes"), modes).unwrap();
+        }
+        // The card itself, which is no display.
+        std::fs::create_dir_all(dir.join("card1")).unwrap();
+        let count = |w: u32, h: u32| displays_in(&dir, [format!("{w}x{h}"), format!("{h}x{w}")]);
+        assert_eq!((count(1920, 1080), count(3840, 2160), count(1, 1)), (3, 1, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(displays_in(&dir, ["".into(), "".into()]), 0);
+    }
+
+    #[test]
+    fn recording_time_counts_from_video_time_zero() {
+        let mut st = CaptureStatus::default();
+        let zero = crate::webcam::monotonic_now() - 0.4;
+        apply_helper_line(&mut st, &format!("READY 1920 1080 {}", (zero * 1e9) as u64));
+        let elapsed = st.ready_at.unwrap().elapsed().as_secs_f64();
+        assert!((0.4..0.6).contains(&elapsed), "{elapsed}");
+        // A time from another clock is not believed.
+        let mut st = CaptureStatus::default();
+        apply_helper_line(&mut st, "READY 1920 1080 1");
+        assert!(st.ready_at.unwrap().elapsed().as_secs_f64() < 0.2);
+    }
+
+    #[test]
+    fn says_what_stopped_the_encoder() {
+        let video = Path::new("/nonexistent/a.mp4");
+        assert_eq!(explain("the sound server stopped", video), "the sound server stopped");
+        assert_eq!(explain("the video encoder stopped", video), "the video encoder stopped; try again");
+    }
+
+    #[test]
     fn parses_stall_and_loss_reports() {
         let mut st = CaptureStatus::default();
         apply_helper_line(&mut st, "READY 1920 1080 12345678900000");
         assert_eq!(st.size, Some((1920, 1080)));
         assert_eq!(st.ready_mono, Some(12345.6789));
         apply_helper_line(&mut st, "STALLED 64.900");
-        assert_eq!(st.stalled.map(|(_, sec)| sec), Some(64.9));
+        assert!(st.stalled.is_some());
         apply_helper_line(&mut st, "FLOWING");
         assert!(st.stalled.is_none());
         apply_helper_line(&mut st, "LOST 65.250 the screen-cast source went away");
         assert_eq!(st.lost, Some((65.25, "the screen-cast source went away".to_string())));
         apply_helper_line(&mut st, "LOST nope");
         assert_eq!(st.lost.as_ref().map(|l| l.0), Some(65.25));
+    }
+
+    #[test]
+    fn a_resting_pointer_takes_no_room_in_the_log() {
+        let mut log = Vec::new();
+        // The live camera may still be on its way (`zoom`) while it rests.
+        let at = |i: i32, x: f32| RecordedZoomEvent {
+            timestamp_sec: i as f32 * 0.016,
+            cursor_x: x,
+            zoom: 1.0 + i as f32 * 0.001,
+            ..Default::default()
+        };
+        for i in 0..1000 {
+            log_zoom_event(&mut log, at(i, 0.2 + (i - 500).clamp(0, 10) as f32 * 0.01));
+        }
+        assert!(log.len() < 16, "{} entries", log.len());
+        // It rests until the moment it moves.
+        assert_eq!((log[1].timestamp_sec, log[1].cursor_x), (500.0 * 0.016, 0.2));
+        assert_eq!(log.last().map(|e| e.timestamp_sec), Some(999.0 * 0.016));
+        log_zoom_event(&mut log, RecordedZoomEvent { clicked: true, ..at(1000, 0.3) });
+        log_zoom_event(&mut log, at(1001, 0.3));
+        assert!(log[log.len() - 2].clicked);
     }
 
     #[test]

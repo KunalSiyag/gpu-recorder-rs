@@ -30,6 +30,7 @@ body:
       options:
         - npm / npx
         - cargo install
+        - Flatpak
         - AUR
         - Release tarball
         - Built from source
@@ -82,4 +83,5 @@ body:
     id: logs
     attributes:
       label: Terminal output or logs
+      description: If a recording failed, add `~/.cache/hypergsr/capture.log`.
       render: text

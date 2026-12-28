@@ -1,7 +1,7 @@
 'use strict';
 
 const { accessSync, constants, readFileSync } = require('node:fs');
-const { join } = require('node:path');
+const { basename, join } = require('node:path');
 
 const icons = [
   'hypergsr-logo.svg',
@@ -11,6 +11,12 @@ const icons = [
   'icon-stop.svg',
   'icon-sun.svg',
   'icon-theme.svg',
+];
+// Texts that must come with the font and the networks inside the binary.
+const licenses = [
+  'fonts/Inter-LICENSE.txt',
+  'models/LICENSE-face_detection_yunet',
+  'models/LICENSE-selfie_segmentation',
 ];
 
 function checkPackage(root = join(__dirname, '..')) {
@@ -37,6 +43,9 @@ function checkPackage(root = join(__dirname, '..')) {
   for (const name of icons) {
     accessSync(join(directory, 'assets', name), constants.R_OK);
   }
+  for (const name of licenses) {
+    accessSync(join(directory, 'licenses', basename(name)), constants.R_OK);
+  }
   const build = JSON.parse(readFileSync(join(directory, 'build.json'), 'utf8'));
   if (build.version !== version || build.target !== 'x86_64-unknown-linux-gnu') {
     throw new Error('Native build metadata does not match this package.');
@@ -52,4 +61,4 @@ if (require.main === module) {
     process.exitCode = 1;
   }
 }
-module.exports = { checkPackage, icons };
+module.exports = { checkPackage, icons, licenses };

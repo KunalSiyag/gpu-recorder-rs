@@ -1,22 +1,24 @@
+use crate::settings::CameraLayout;
 use crate::island_position::{self, IslandPos, DEFAULT_TOP_MARGIN};
-use crate::state::SharedStudioState;
-use crate::zoom_engine::{AutoZoomMode, ComboActionMode, ZoomComboBinding};
+use crate::cursor::ClickRipple;
+use crate::state::{Finished, Phase, SharedStudioState, StudioState};
+use crate::ticker::Ticker;
+use crate::zoom_engine::{AutoZoomMode, CameraViewport};
 use glib::object::ObjectType;
-use glib::ControlFlow;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, DrawingArea,
     EventControllerKey, EventControllerMotion, EventControllerScroll, EventControllerScrollFlags,
     GestureClick, GestureDrag, Image, Label, Orientation,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ISLAND_WINDOW_TITLE: &str = "HyperGSR Dynamic Island";
 
@@ -84,10 +86,13 @@ pub fn launch_gtk_ui(state: SharedStudioState, _web_port: u16) {
         app.set_flags(gio::ApplicationFlags::NON_UNIQUE);
     }
 
+    // For the style sheets: GTK's own windows, which open files, keep their look.
+    app.connect_window_added(|_, window| window.add_css_class("hypergsr"));
+
     app.connect_activate(move |app| {
         // Launching HyperGSR again shows the island that is already open.
-        if let Some(window) = app.windows().into_iter().find(|w| w.title().as_deref() == Some(ISLAND_WINDOW_TITLE)) {
-            window.present();
+        if app.windows().iter().any(|w| w.title().as_deref() == Some(ISLAND_WINDOW_TITLE)) {
+            app.activate_action("show", None);
             return;
         }
         build_dynamic_island(app, state.clone());
@@ -106,9 +111,19 @@ struct LayerShell {
     window: *mut c_void,
     set_anchor: unsafe extern "C" fn(*mut c_void, c_int, c_int),
     set_margin: unsafe extern "C" fn(*mut c_void, c_int, c_int),
+    set_keyboard_mode: unsafe extern "C" fn(*mut c_void, c_int),
 }
 
+/// Set for a recorder that an agent starts.
+pub(crate) const FOR_AGENT: &str = "HYPERGSR_FOR_AGENT";
+
 impl LayerShell {
+    /// COSMIC gives the keyboard to every window that appears and may have it,
+    /// and what somebody types elsewhere would press the bar's buttons.
+    fn may_take_keyboard(&self, may: bool) {
+        unsafe { (self.set_keyboard_mode)(self.window, if may { 2 } else { 0 }) };
+    }
+
     /// `None` is the default spot: centered under the top edge.
     fn place(&self, pos: Option<IslandPos>) {
         unsafe {
@@ -214,12 +229,14 @@ fn init_wayland_layer_shell(window: &ApplicationWindow) -> Option<LayerShell> {
         (api.set_anchor)(win_ptr, 1, 0);
         (api.set_anchor)(win_ptr, 3, 0);
         (api.set_exclusive_zone)(win_ptr, -1);
-        (api.set_keyboard_mode)(win_ptr, 2); // ON_DEMAND
         let layer = LayerShell {
             window: win_ptr,
             set_anchor: api.set_anchor,
             set_margin: api.set_margin,
+            set_keyboard_mode: api.set_keyboard_mode,
         };
+        // An agent starts it while somebody is typing to the agent.
+        layer.may_take_keyboard(std::env::var_os(FOR_AGENT).is_none());
         layer.place(None);
         Some(layer)
     }
@@ -393,14 +410,34 @@ fn install_island_drag(
     keep_on_screen
 }
 
+/// Every button, before what the rules for single ones say.
+const BUTTON_CSS: &str = r#"
+.hypergsr button {
+    background-image: none;
+    box-shadow: none;
+    outline: none;
+    border-radius: 999px;
+    padding: 4px 10px;
+    min-height: 24px;
+    min-width: 0px;
+    font-size: 11px;
+    font-weight: 700;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: rgba(255, 255, 255, 0.06);
+    color: #e4e4e7;
+}
+.hypergsr button:hover {
+    background-color: rgba(255, 255, 255, 0.12);
+    border-color: rgba(255, 255, 255, 0.18);
+    color: #ffffff;
+}
+"#;
+
 fn load_dynamic_island_css() {
     let provider = CssProvider::new();
     provider.load_from_data(
         r#"
-        window,
-        window.background,
-        window.csd,
-        window.solid-csd {
+        window.hypergsr {
             background-color: transparent;
             background-image: none;
             background: transparent;
@@ -454,26 +491,6 @@ fn load_dynamic_island_css() {
             font-size: 11.5px;
             font-weight: 800;
             color: #fb7185;
-        }
-
-        button {
-            background-image: none;
-            box-shadow: none;
-            outline: none;
-            border-radius: 999px;
-            padding: 4px 10px;
-            min-height: 24px;
-            min-width: 0px;
-            font-size: 11px;
-            font-weight: 700;
-            border: 1px solid rgba(255, 255, 255, 0.08);
-            background-color: rgba(255, 255, 255, 0.06);
-            color: #e4e4e7;
-        }
-        button:hover {
-            background-color: rgba(255, 255, 255, 0.12);
-            border-color: rgba(255, 255, 255, 0.18);
-            color: #ffffff;
         }
 
         button.lens-pill {
@@ -753,6 +770,13 @@ fn load_dynamic_island_css() {
         "#,
     );
     if let Some(display) = gdk4::Display::default() {
+        let buttons = CssProvider::new();
+        buttons.load_from_data(BUTTON_CSS);
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &buttons,
+            gtk4::STYLE_PROVIDER_PRIORITY_USER - 1,
+        );
         gtk4::style_context_add_provider_for_display(
             &display,
             &provider,
@@ -772,12 +796,18 @@ fn load_dynamic_island_css() {
 /// top-lit surfaces. No outer shadows: they would widen the island's input
 /// area and block clicks on whatever is behind it.
 const ISLAND_POLISH_CSS: &str = r#"
-button {
+.hypergsr button {
+    font-size: 12px;
     font-weight: 560;
     letter-spacing: -0.1px;
+    min-height: 26px;
     transition: background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out;
 }
-button image { opacity: 0.92; }
+/* Where the keyboard is, for those who use it. */
+.hypergsr button:focus-visible { outline: 2px solid #7dd3fc; outline-offset: 0px; }
+.theme-light button:focus-visible { outline-color: #0369a1; }
+.hypergsr button image { opacity: 0.92; }
+.hypergsr button:disabled { opacity: 0.45; }
 button.seg-btn image, button.toggle-chip image { opacity: 0.85; }
 button.seg-btn:hover image { opacity: 1; }
 
@@ -791,6 +821,19 @@ button.seg-btn:hover image { opacity: 1; }
 .island-countdown { color: #fbbf24; }
 .theme-light .island-countdown { color: #b45309; }
 button.pause-pill { padding: 4px 8px; }
+/* As wide as the logo it replaces, with a larger area to click. */
+button.ai-pill {
+    min-width: 16px;
+    min-height: 16px;
+    padding: 3px;
+    margin: -4px 0 -4px -8px;
+    font-size: 10.5px;
+    font-weight: 700;
+    background-color: rgba(129, 140, 248, 0.18);
+    border: 1px solid rgba(129, 140, 248, 0.55);
+    color: #c7d2fe;
+}
+.theme-light button.ai-pill { background-color: rgba(79, 70, 229, 0.10); color: #3730a3; }
 button.pause-pill-on {
     padding: 4px 8px;
     background-color: rgba(251, 191, 36, 0.18);
@@ -833,7 +876,6 @@ button.close-pill:hover image { opacity: 1; }
 .status-strip { font-weight: 500; }
 
 /* Legibility: larger type and brighter secondary text on the dark theme. */
-button { font-size: 12px; min-height: 26px; }
 button.seg-btn, button.seg-btn-active { font-size: 12px; min-height: 26px; padding: 3px 8px; }
 button.seg-btn { color: #c3c9d4; }
 button.seg-btn:hover { color: #ffffff; }
@@ -912,8 +954,27 @@ pub(crate) fn set_btn_text(button: &Button, text: &str) {
     }
 }
 
+/// What a screen reader calls `widget`, which shows no words, or too few.
+pub(crate) fn set_name(widget: &impl IsA<gtk4::Accessible>, name: &str) {
+    // The words on a button would go before it.
+    widget.reset_relation(gtk4::AccessibleRelation::LabelledBy);
+    widget.update_property(&[gtk4::accessible::Property::Label(name)]);
+}
+
+/// Tells a screen reader whether a button that stays pressed is.
+pub(crate) fn set_pressed(button: &Button, on: bool) {
+    let pressed = if on { gtk4::AccessibleTristate::True } else { gtk4::AccessibleTristate::False };
+    button.update_state(&[gtk4::accessible::State::Pressed(pressed)]);
+}
+
+/// Names a button that shows only an icon, and says more when pointed at.
+fn explain(button: &Button, name: &str, tip: &str) {
+    set_name(button, name);
+    button.set_tooltip_text(Some(tip));
+}
+
 /// The newest saved recording in `dir`.
-fn latest_recording(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn latest_recording(dir: &Path) -> Option<PathBuf> {
     std::fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok())
@@ -931,11 +992,14 @@ pub(crate) fn save_widget_png(widget: &impl IsA<gtk4::Widget>, window: &impl IsA
     let paintable = gtk4::WidgetPaintable::new(Some(widget));
     let w = widget.width().max(1);
     let h = widget.height().max(1);
+    // As sharp as on the screen it is on.
+    let scale = widget.scale_factor() as f32;
     let snap = gtk4::Snapshot::new();
+    snap.scale(scale, scale);
     gdk4::prelude::PaintableExt::snapshot(&paintable, &snap, w as f64, h as f64);
     if let Some(node) = snap.to_node() {
         if let Some(renderer) = gtk4::prelude::NativeExt::renderer(window) {
-            let rect = gtk4::graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
+            let rect = gtk4::graphene::Rect::new(0.0, 0.0, w as f32 * scale, h as f32 * scale);
             let tex = gtk4::prelude::GskRendererExt::render_texture(&renderer, &node, Some(&rect));
             let _ = gdk4::prelude::TextureExt::save_to_png(&tex, path);
         }
@@ -947,12 +1011,12 @@ fn sync_pause_button(button: &Button, image: &Image, paused: bool) {
     let shortcut = crate::shortcuts::PAUSE_LABEL;
     if paused {
         crate::symbolic_icon::set(image, "play");
-        button.set_tooltip_text(Some(&format!("Continue recording ({shortcut})")));
+        explain(button, "Continue recording", &format!("Continue recording ({shortcut})"));
         button.remove_css_class("pause-pill");
         button.add_css_class("pause-pill-on");
     } else {
         crate::symbolic_icon::set(image, "pause");
-        button.set_tooltip_text(Some(&format!("Pause ({shortcut}); the pause is cut from the video")));
+        explain(button, "Pause", &format!("Pause ({shortcut}); the pause is cut from the video"));
         button.remove_css_class("pause-pill-on");
         button.add_css_class("pause-pill");
     }
@@ -960,13 +1024,11 @@ fn sync_pause_button(button: &Button, image: &Image, paused: bool) {
 
 pub(crate) fn set_active_segment(buttons: &[Button], active_idx: usize) {
     for (idx, btn) in buttons.iter().enumerate() {
-        if idx == active_idx {
-            btn.remove_css_class("seg-btn");
-            btn.add_css_class("seg-btn-active");
-        } else {
-            btn.remove_css_class("seg-btn-active");
-            btn.add_css_class("seg-btn");
-        }
+        let on = idx == active_idx;
+        let (old, new) = if on { ("seg-btn", "seg-btn-active") } else { ("seg-btn-active", "seg-btn") };
+        btn.remove_css_class(old);
+        btn.add_css_class(new);
+        set_pressed(btn, on);
     }
 }
 
@@ -986,17 +1048,262 @@ pub(crate) fn draw_rounded_rect(cr: &gtk4::cairo::Context, x: f64, y: f64, w: f6
     cr.close_path();
 }
 
+/// Width of the small wave next to the logo, and the gap after it.
+const WAVE_WIDTH: i32 = 22;
+const BRAND_GAP: i32 = 5;
+/// Height of a second line in the drawer's footer.
+const FOOTER_LINE: i32 = 16;
+
+/// The small wave next to the logo: the microphone, while one is recorded.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Wave {
+    tone: WaveTone,
+    /// How loud it was at the last looks, from 0 to `LOUDEST`, the latest last.
+    loud: [u8; 4],
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum WaveTone {
+    #[default]
+    Idle,
+    Live,
+    Zoomed,
+}
+
+impl Wave {
+    const LOUDEST: f32 = 12.0;
+
+    fn draw(self, cr: &gtk4::cairo::Context, h: f64) {
+        let (r, g, b) = match self.tone {
+            WaveTone::Idle => (0.62, 0.65, 0.72),
+            WaveTone::Live => (0.95, 0.24, 0.38),
+            WaveTone::Zoomed => (0.08, 0.75, 0.52),
+        };
+        cr.set_source_rgb(r, g, b);
+        for (i, loud) in self.loud.into_iter().enumerate() {
+            let bar = (h * (0.30 + 0.70 * f64::from(loud) / f64::from(Self::LOUDEST))).clamp(3.0, h - 2.0);
+            draw_rounded_rect(cr, 1.5 + i as f64 * 5.0, (h - bar) * 0.5, 2.8, bar, 1.4);
+            cr.fill().ok();
+        }
+    }
+}
+
+/// What the camera page draws of the zoom.
+#[derive(Clone, Default)]
+struct Viewfinder {
+    viewport: CameraViewport,
+    cursor: (f32, f32),
+    ripples: Vec<ClickRipple>,
+    now_ms: u64,
+    /// The latest zoom levels, oldest first.
+    zooms: VecDeque<f32>,
+}
+
+impl Viewfinder {
+    const ZOOMS: usize = 72;
+
+    /// Takes over the state's view. False when it looks as before, to a
+    /// quarter of a pixel.
+    fn update(&mut self, g: &StudioState) -> bool {
+        let looks = |v: &CameraViewport, (x, y): (f32, f32)| {
+            [v.uv_min_x, v.uv_min_y, v.uv_w, v.uv_h, x, y].map(|n| (n * 1600.0).round() as i32)
+        };
+        let before = looks(&self.viewport, self.cursor);
+        self.viewport = g.last_viewport;
+        self.cursor = (g.last_cursor.smooth_x, g.last_cursor.smooth_y);
+        self.now_ms = g.now_ms();
+        let rippled = !self.ripples.is_empty();
+        self.ripples = g.cursor_tracker.active_ripples().to_vec();
+        if self.zooms.len() >= Self::ZOOMS {
+            self.zooms.pop_front();
+        }
+        self.zooms.push_back(self.viewport.zoom);
+        // A curve that is not flat moves on.
+        let flat = self.zooms.iter().all(|z| (z - self.viewport.zoom).abs() < 0.005);
+        !flat || rippled || !self.ripples.is_empty() || looks(&self.viewport, self.cursor) != before
+    }
+}
+
+/// Changes the zoom by hand, towards a spot on the screen, and says what it did.
+type ZoomChange = fn(&mut StudioState, f32, f32) -> String;
+
+fn toggle_zoom_lock(g: &mut StudioState, x: f32, y: f32) -> String {
+    let depth = g.zoom_cfg.target_zoom;
+    if g.zoom_engine.toggle_manual_lock(x, y, depth) {
+        format!("The zoom stays at {depth:.1}× until you unlock it")
+    } else {
+        "The zoom is free again".to_string()
+    }
+}
+
+fn release_zoom(g: &mut StudioState, _x: f32, _y: f32) -> String {
+    g.zoom_engine.release_manual_lock();
+    "Back to the whole screen".to_string()
+}
+
+fn wheel_zoom(g: &mut StudioState, x: f32, y: f32, step: f32) -> String {
+    format!("The zoom stays at {:.1}×", g.zoom_engine.adjust_manual_zoom_wheel(x, y, step))
+}
+
+/// How often the bar looks around: at 60 Hz while the cursor steers a zoom
+/// that is recorded or shown,
+const FOLLOW: Duration = Duration::from_millis(16);
+/// while something else is under way (saving, instant replay, the
+/// teleprompter),
+const PROGRESS: Duration = Duration::from_millis(100);
+/// and otherwise only to see whether an AI agent came or changed something.
+const REST: Duration = Duration::from_millis(500);
+
+/// Counts the threads that quitting has to wait for.
+#[derive(Clone, Default)]
+struct AtWork(Arc<AtomicUsize>);
+
+struct Working(Arc<AtomicUsize>);
+
+impl AtWork {
+    /// Until the result is dropped, by a panic too.
+    fn begin(&self) -> Working {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Working(self.0.clone())
+    }
+
+    fn any(&self) -> bool {
+        self.0.load(Ordering::Relaxed) > 0
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The bar's status text, and the drawer's footer with room for more.
+#[derive(Clone)]
+struct Status {
+    bar: Label,
+    footer: Label,
+}
+
+impl Status {
+    /// Tells what happened where people look: the start of it in the bar, all
+    /// of it when they point there, and in the drawer.
+    fn tell(&self, text: &str) {
+        self.bar.set_text(&shortened(text, 44));
+        self.bar.set_tooltip_text(Some(text));
+        self.footer.set_text(text);
+    }
+
+    /// A word in the bar, and the rest in the drawer.
+    fn set(&self, short: &str, long: &str) {
+        self.bar.set_text(short);
+        self.bar.set_tooltip_text(None);
+        self.footer.set_text(long);
+    }
+}
+
+/// At most `max` characters of `text`. (A label that ellipsizes by itself
+/// shrinks to "…" in a window as small as its contents.)
+fn shortened(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let start: String = text.chars().take(max - 1).collect();
+    format!("{}…", start.trim_end())
+}
+
+fn set_text(label: &Label, text: &str) {
+    if label.text() != text {
+        label.set_text(text);
+    }
+}
+
+/// The width `label` takes for `text`. Lets go of the width it was given.
+fn width_of(label: &Label, text: &str) -> i32 {
+    let shown = label.text();
+    label.set_width_request(-1);
+    label.set_text(text);
+    let width = label.measure(Orientation::Horizontal, -1).1;
+    label.set_text(&shown);
+    width
+}
+
+/// How many whole steps a wheel has turned now, with what `rest` had left. The
+/// other way it starts from nothing.
+fn whole_steps(rest: &Cell<f64>, turned: f64) -> u32 {
+    let sum = if rest.get() * turned < 0.0 { turned } else { rest.get() + turned };
+    rest.set(sum.fract());
+    sum.abs() as u32
+}
+
+/// Shows on the Studio button whether the drawer is open.
+fn mark_open(button: &Button, open: bool) {
+    button.set_label(if open { "Studio ▴" } else { "Studio ▾" });
+    set_name(button, "Studio");
+    button.update_state(&[gtk4::accessible::State::Expanded(Some(open))]);
+    let (old, new) = if open { ("studio-pill", "studio-pill-open") } else { ("studio-pill-open", "studio-pill") };
+    button.remove_css_class(old);
+    button.add_css_class(new);
+}
+
+/// Shows on its button which look the island has.
+fn show_look(button: &Button, image: &Image, light: bool) {
+    image.set_from_file(Some(asset_path(if light { "icon-sun.svg" } else { "icon-theme.svg" })));
+    let tip = if light { "Switch to the dark look" } else { "Switch to the light look" };
+    explain(button, tip, tip);
+}
+
+/// The video made last: since the start, or else the newest in the folder.
+fn latest_video(state: &SharedStudioState) -> Option<PathBuf> {
+    let (last, dir) = {
+        let g = state.lock();
+        (g.last_saved_file.as_ref().map(PathBuf::from), g.videos_dir.clone())
+    };
+    last.filter(|p| p.is_file()).or_else(|| latest_recording(&dir))
+}
+
+/// The one that was written last.
+fn newest(videos: [Option<PathBuf>; 2]) -> Option<PathBuf> {
+    videos.into_iter().flatten().max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+}
+
+/// Opens a file or folder in the app the desktop has for it. `label` tells
+/// when there is none.
+pub(crate) fn open_outside(path: PathBuf, label: &Label) {
+    let (tell, failed) = tokio::sync::oneshot::channel();
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let opened = crate::as_the_user("xdg-open").arg(path).status().is_ok_and(|s| s.success());
+        // On some desktops it runs for as long as that app.
+        let _ = tell.send(!opened && start.elapsed() < Duration::from_secs(5));
+    });
+    let label = label.clone();
+    glib::spawn_future_local(async move {
+        if failed.await == Ok(true) {
+            label.set_text(&format!("No app on this computer could open {name}"));
+        }
+    });
+}
+
 fn build_dynamic_island(app: &Application, state: SharedStudioState) {
+    // The bar can come back while an editor keeps the app running. What the
+    // app was started for was done by the first one.
+    thread_local! { static BUILT: Cell<bool> = const { Cell::new(false) }; }
+    let first = !BUILT.replace(true);
     load_dynamic_island_css();
     if let (Some(display), Some(dir)) = (gdk4::Display::default(), crate::bundled::symbolic_icon_dir()) {
         gtk4::IconTheme::for_display(&display).add_search_path(dir);
     }
 
-    let is_light_mode = Arc::new(AtomicBool::new(false));
-    if std::env::var("HYPERGSR_THEME").as_deref() == Ok("light") {
-        is_light_mode.store(true, Ordering::Relaxed);
-    }
+    // For one run, these go before the look that was chosen.
+    let light = std::env::var("HYPERGSR_THEME").as_deref() == Ok("light")
+        || std::env::var("HYPERGSR_LIGHT_THEME").as_deref() == Ok("1")
+        || state.lock().settings.light_theme;
+    let is_light_mode = Arc::new(AtomicBool::new(light));
     let start_expanded = std::env::var("HYPERGSR_EXPANDED").as_deref() == Ok("1");
+
+    let ticker = Rc::new(Ticker::default());
 
     let window = ApplicationWindow::builder()
         .application(app)
@@ -1027,7 +1334,7 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
     top_row.set_valign(Align::Center);
 
     // 1. Left Brand & Waveform Pill
-    let brand_box = GtkBox::new(Orientation::Horizontal, 5);
+    let brand_box = GtkBox::new(Orientation::Horizontal, BRAND_GAP);
     brand_box.add_css_class("brand-pill");
     brand_box.set_valign(Align::Center);
 
@@ -1035,60 +1342,37 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
     logo_img.set_pixel_size(16);
 
     let wave_indicator = DrawingArea::new();
-    wave_indicator.set_content_width(22);
+    wave_indicator.set_content_width(WAVE_WIDTH);
     wave_indicator.set_content_height(13);
+    let wave = Rc::new(Cell::new(Wave::default()));
     {
-        let st = state.clone();
-        wave_indicator.set_draw_func(move |_, cr, _w, h| {
-            let Some(g) = st.try_lock() else { return };
-            let is_rec = g.encoder_session.is_some();
-            let t = g.now_ms() as f64 / 1000.0;
-            let zoom = g.last_viewport.zoom as f64;
-            drop(g);
-
-            for i in 0..4 {
-                let x = 1.5 + i as f64 * 5.0;
-                let phase = t * 7.5 + i as f64 * 1.15;
-                let amp = if is_rec {
-                    0.35 + 0.65 * phase.sin().abs()
-                } else if zoom > 1.06 {
-                    0.30 + 0.60 * (phase * 1.2).cos().abs()
-                } else {
-                    0.30
-                };
-                let bar_h = (h as f64 * amp).clamp(3.0, h as f64 - 2.0);
-                let y = (h as f64 - bar_h) * 0.5;
-
-                if is_rec {
-                    cr.set_source_rgb(0.95, 0.24, 0.38);
-                } else if zoom > 1.06 {
-                    cr.set_source_rgb(0.08, 0.75, 0.52);
-                } else {
-                    cr.set_source_rgb(0.62, 0.65, 0.72);
-                }
-                draw_rounded_rect(cr, x, y, 2.8, bar_h, 1.4);
-                cr.fill().ok();
-            }
-        });
+        let wave = wave.clone();
+        wave_indicator.set_draw_func(move |_, cr, _, h| wave.get().draw(cr, f64::from(h)));
     }
 
     let status_lbl = Label::new(Some("HyperGSR"));
     status_lbl.add_css_class("island-title");
+    status_lbl.set_xalign(0.0);
+
+    // Shown while an AI agent is at work. Agents come and go by themselves, so
+    // it takes the logo's place: no other button may move under the pointer.
+    let ai_btn = Button::with_label("AI");
+    ai_btn.add_css_class("ai-pill");
+    ai_btn.set_cursor_from_name(Some("default"));
+    ai_btn.set_visible(false);
 
     brand_box.append(&logo_img);
+    brand_box.append(&ai_btn);
     brand_box.append(&wave_indicator);
     brand_box.append(&status_lbl);
 
-    // 2. Fixed-Width Live Auto-Zoom Pill (Click: Toggle Manual Lock | Scroll: Dial Zoom | Right-Click: Reset 1.0x)
+    // 2. Zoom pill (click: hold the zoom, scroll: closer or wider, right click: the whole screen)
     let zoom_pill_btn = Button::new();
     zoom_pill_btn.add_css_class("lens-pill");
-    zoom_pill_btn.set_tooltip_text(Some(
-        "Click: Toggle Manual Zoom Lock · Scroll Wheel: Dial Zoom (1.0×–3.2×) · Right-Click: Reset 1.0×",
-    ));
     let zoom_pill_box = GtkBox::new(Orientation::Horizontal, 4);
     let zoom_icon = Image::from_file(asset_path("icon-autozoom.svg"));
     zoom_icon.set_pixel_size(12);
-    let zoom_pill_lbl = Label::new(Some("2.0× Auto"));
+    let zoom_pill_lbl = Label::new(None);
     zoom_pill_box.append(&zoom_icon);
     zoom_pill_box.append(&zoom_pill_lbl);
     zoom_pill_btn.set_child(Some(&zoom_pill_box));
@@ -1100,7 +1384,6 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
     // 3. Shutter Record / Stop Button
     let rec_btn = Button::new();
     rec_btn.add_css_class("shutter-rec");
-    rec_btn.set_tooltip_text(Some("Start / Stop 60 FPS Zero-Copy GPU Recording"));
     let rec_btn_box = GtkBox::new(Orientation::Horizontal, 5);
     let rec_icon = Image::from_file(asset_path("icon-record.svg"));
     rec_icon.set_pixel_size(12);
@@ -1118,14 +1401,45 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
     let pause_btn = Button::new();
     let pause_icon = icon("pause", 14);
     pause_btn.set_child(Some(&pause_icon));
-    pause_btn.add_css_class("pause-pill");
-    pause_btn.set_tooltip_text(Some(&format!("Pause ({})", crate::shortcuts::PAUSE_LABEL)));
+    sync_pause_button(&pause_btn, &pause_icon, false);
     pause_btn.set_visible(false);
+
+    // Says the line again: the last try is cut from the video.
+    let retake_btn = icon_button("retake", "");
+    retake_btn.add_css_class("pause-pill");
+    explain(
+        &retake_btn,
+        "Say the line again",
+        &format!(
+            "Say the line again ({}): the last try is cut from the video. Or just say \"retake\" while the \
+             teleprompter or an AI agent follows along",
+            crate::shortcuts::RETAKE_LABEL
+        ),
+    );
+    retake_btn.set_visible(false);
+
+    // Camera layouts, while a recording has a camera.
+    let (scene_track, scene_btns) = {
+        let st = state.clone();
+        crate::studio_panel::segments(&CameraLayout::ALL.map(CameraLayout::label), 0, move |i| {
+            st.lock().set_scene(CameraLayout::ALL[i]);
+        })
+    };
+    set_name(&scene_track, "Camera layout");
+    scene_track.set_visible(false);
+    scene_track.set_tooltip_text(Some(&format!(
+        "What the video shows from now on; {} fills it with your camera and back",
+        crate::shortcuts::CAMERA_LABEL
+    )));
 
     // Instant replay: starts the buffer, then saves clips of the last seconds.
     let replay_btn = icon_button("replay", "");
     replay_btn.add_css_class("theme-pill");
-    replay_btn.set_tooltip_text(Some("Start instant replay: keeps the last seconds so you can save them as a clip"));
+    explain(
+        &replay_btn,
+        "Start instant replay",
+        "Start instant replay: keeps the last seconds so you can save them as a clip",
+    );
     replay_btn.set_visible(state.lock().settings.replay_sec > 0);
     let clip_btn = icon_button("replay", "Save clip");
     clip_btn.add_css_class("shutter-rec");
@@ -1135,47 +1449,43 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
     replay_stop_icon.set_pixel_size(12);
     replay_stop_btn.set_child(Some(&replay_stop_icon));
     replay_stop_btn.add_css_class("shutter-stop");
-    replay_stop_btn.set_tooltip_text(Some("Stop instant replay"));
+    explain(&replay_stop_btn, "Stop instant replay", "Stop instant replay");
     replay_stop_btn.set_visible(false);
 
     // Opens the editor on the latest recording.
     let edit_btn = icon_button("trim", "");
     edit_btn.add_css_class("theme-pill");
-    edit_btn.set_tooltip_text(Some("Trim the latest recording, or export it vertical, square, WebM, or GIF"));
-    edit_btn.set_visible(latest_recording(&state.lock().videos_dir).is_some());
+    explain(
+        &edit_btn,
+        "Edit the latest recording",
+        "Trim the latest recording, or export it vertical, square, WebM, or GIF",
+    );
+    let can_edit = Rc::new(Cell::new(latest_recording(&state.lock().videos_dir).is_some()));
+    edit_btn.set_visible(can_edit.get());
 
-    // 4. Quick Dark / Light Theme Pill
+    // 4. The dark or the light look
     let theme_btn = Button::new();
     theme_btn.add_css_class("theme-pill");
-    theme_btn.set_tooltip_text(Some("Switch between Obsidian Dark & Pearl Light"));
-    let theme_icon = Image::from_file(if is_light_mode.load(Ordering::Relaxed) {
-        asset_path("icon-sun.svg")
-    } else {
-        asset_path("icon-theme.svg")
-    });
+    let theme_icon = Image::new();
     theme_icon.set_pixel_size(13);
     theme_btn.set_child(Some(&theme_icon));
+    show_look(&theme_btn, &theme_icon, light);
 
     // 5. Compact Studio Drawer Toggle Pill
-    let expand_btn = Button::with_label(if start_expanded {
-        "Studio ▴"
-    } else {
-        "Studio ▾"
-    });
-    expand_btn.add_css_class(if start_expanded {
-        "studio-pill-open"
-    } else {
-        "studio-pill"
-    });
+    let expand_btn = Button::new();
+    mark_open(&expand_btn, start_expanded);
+    expand_btn.set_tooltip_text(Some("Choose what to record, and how the video looks"));
 
     // 6. Quit Button
     let close_btn = icon_button("close", "");
     close_btn.add_css_class("close-pill");
-    close_btn.set_tooltip_text(Some("Quit HyperGSR"));
+    explain(&close_btn, "Quit", "Quit HyperGSR");
 
     top_row.append(&brand_box);
     top_row.append(&zoom_pill_btn);
     top_row.append(&top_spacer);
+    top_row.append(&scene_track);
+    top_row.append(&retake_btn);
     top_row.append(&resume_btn);
     top_row.append(&pause_btn);
     top_row.append(&rec_btn);
@@ -1213,25 +1523,27 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
     let vis_hdr = GtkBox::new(Orientation::Horizontal, 6);
     let gpu_icon = Image::from_file(asset_path("icon-gpu.svg"));
     gpu_icon.set_pixel_size(12);
-    let vis_title = Label::new(Some("LIVE CURSOR CAMERA"));
+    let vis_title = Label::new(Some("LIVE ZOOM PREVIEW"));
     vis_title.add_css_class("section-cap");
     vis_title.set_hexpand(true);
     vis_title.set_halign(Align::Start);
 
-    let coord_lbl = Label::new(Some("DRM #92 · (960, 540)"));
-    coord_lbl.add_css_class("coord-badge");
+    let zoom_lbl = Label::new(Some("1.00×"));
+    zoom_lbl.add_css_class("coord-badge");
 
     vis_hdr.append(&gpu_icon);
     vis_hdr.append(&vis_title);
-    vis_hdr.append(&coord_lbl);
+    vis_hdr.append(&zoom_lbl);
     vis_card.append(&vis_hdr);
 
     let radar_area = DrawingArea::new();
     radar_area.set_content_width(382);
     radar_area.set_content_height(126);
 
-    let zoom_history: std::rc::Rc<std::cell::RefCell<VecDeque<f32>>> =
-        std::rc::Rc::new(std::cell::RefCell::new(VecDeque::from(vec![1.0; 72])));
+    let view = Rc::new(RefCell::new(Viewfinder {
+        zooms: VecDeque::from(vec![1.0; Viewfinder::ZOOMS]),
+        ..Viewfinder::default()
+    }));
 
     let motion_ctrl = EventControllerMotion::new();
     {
@@ -1264,21 +1576,15 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
     radar_area.add_controller(click_ctrl);
 
     {
-        let st = state.clone();
-        let z_hist = zoom_history.clone();
+        let view = view.clone();
         let light_flag = is_light_mode.clone();
         radar_area.set_draw_func(move |_area, cr, width, height| {
-            let Some(g) = st.try_lock() else { return };
+            let view = view.borrow();
             let w = width as f64;
             let h = height as f64;
             let screen_h = h - 28.0;
             let light = light_flag.load(Ordering::Relaxed);
-
-            let vp = g.last_viewport;
-            let cur = g.last_cursor;
-            let now_ms = g.now_ms();
-            let ripples: Vec<_> = g.cursor_tracker.active_ripples().to_vec();
-            drop(g);
+            let vp = view.viewport;
 
             // 1. Rounded 16:9 Screen Canvas
             draw_rounded_rect(cr, 0.0, 0.0, w, screen_h, 9.0);
@@ -1340,8 +1646,8 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
             }
 
             // 3. Click Ripples
-            for ripple in &ripples {
-                let p = ((now_ms.saturating_sub(ripple.start_ms)) as f64 / 650.0).clamp(0.0, 1.0);
+            for ripple in &view.ripples {
+                let p = ((view.now_ms.saturating_sub(ripple.start_ms)) as f64 / 650.0).clamp(0.0, 1.0);
                 let rx = ripple.x as f64 * w;
                 let ry = ripple.y as f64 * screen_h;
                 cr.set_source_rgba(0.06, 0.76, 0.54, (1.0 - p) * 0.9);
@@ -1351,8 +1657,8 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
             }
 
             // 4. Live Hardware Cursor Dot & Focus Halo
-            let cx = (cur.smooth_x as f64 * w).clamp(4.0, w - 4.0);
-            let cy = (cur.smooth_y as f64 * screen_h).clamp(4.0, screen_h - 4.0);
+            let cx = (view.cursor.0 as f64 * w).clamp(4.0, w - 4.0);
+            let cy = (view.cursor.1 as f64 * screen_h).clamp(4.0, screen_h - 4.0);
 
             cr.set_source_rgba(0.06, 0.76, 0.54, 0.30);
             cr.arc(cx, cy, 8.0, 0.0, std::f64::consts::TAU);
@@ -1377,7 +1683,7 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
             }
             cr.fill().ok();
 
-            let hist = z_hist.borrow();
+            let hist = &view.zooms;
             if hist.len() >= 2 {
                 cr.set_source_rgba(0.98, 0.75, 0.14, 0.95);
                 cr.set_line_width(1.6);
@@ -1402,7 +1708,6 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
         crate::studio_panel::display_dir(&state.lock().settings.recordings_dir())
     )));
     footer_lbl.set_hexpand(true);
-    footer_lbl.set_halign(Align::Start);
     // Long folder names and messages wrap instead of widening the island.
     footer_lbl.set_wrap(true);
     footer_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
@@ -1415,128 +1720,58 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
     let test_zoom_btn = icon_button("lock", "Lock zoom");
     test_zoom_btn.add_css_class("action-chip");
     test_zoom_btn.set_hexpand(true);
-    let pulse_zoom_btn = icon_button("pulse", "Pulse");
-    let reset_zoom_btn = icon_button("wide", "1.0×");
-    {
-        let st = state.clone();
-        let f_lbl = footer_lbl.clone();
-        let r_area = radar_area.clone();
-        test_zoom_btn.connect_clicked(move |btn| {
+    test_zoom_btn.set_tooltip_text(Some("Zooms in at the pointer and stays there until you unlock it"));
+    let pulse_zoom_btn = icon_button("play", "Try it");
+    pulse_zoom_btn.set_tooltip_text(Some("Shows how a click zooms in"));
+    let reset_zoom_btn = icon_button("wide", "Zoom out");
+    reset_zoom_btn.set_tooltip_text(Some("Shows the whole screen again"));
+    let zoom_by_hand: Rc<dyn Fn(ZoomChange)> = {
+        let (st, footer, ticker) = (state.clone(), footer_lbl.clone(), ticker.clone());
+        Rc::new(move |change| {
             let mut g = st.lock();
-            let cx = g.last_cursor.smooth_x.clamp(0.18, 0.82);
-            let cy = g.last_cursor.smooth_y.clamp(0.18, 0.82);
-            let target_z = g.zoom_cfg.target_zoom;
-            let locked = g.zoom_engine.toggle_manual_lock(cx, cy, target_z);
-            g.tick();
+            let (x, y) = (g.last_cursor.smooth_x.clamp(0.18, 0.82), g.last_cursor.smooth_y.clamp(0.18, 0.82));
+            let said = change(&mut g, x, y);
             drop(g);
-            if locked {
-                set_btn_text(btn, "Unlock zoom");
-                f_lbl.set_text(&format!("Manual Zoom Locked at {target_z:.1}×"));
-            } else {
-                set_btn_text(btn, "Lock zoom");
-                f_lbl.set_text("Manual Zoom Unlocked (1.0× Wide)");
+            footer.set_text(&said);
+            ticker.wake();
+        })
+    };
+    let pulse: ZoomChange = |g, x, y| {
+        let (now, depth, cfg) = (g.now_ms(), g.zoom_cfg.target_zoom, g.cursor_cfg.clone());
+        g.cursor_tracker.update(now, x, y, true, false, &cfg);
+        g.zoom_engine.trigger_manual_zoom(x, y, depth, now, 1650);
+        format!("This is how a click zooms to {depth:.1}×")
+    };
+    for (button, change) in [
+        (&zoom_pill_btn, toggle_zoom_lock as ZoomChange),
+        (&test_zoom_btn, toggle_zoom_lock),
+        (&pulse_zoom_btn, pulse),
+        (&reset_zoom_btn, release_zoom),
+    ] {
+        let zoom_by_hand = zoom_by_hand.clone();
+        button.connect_clicked(move |_| zoom_by_hand(change));
+    }
+    {
+        let right_click = GestureClick::new();
+        right_click.set_button(3);
+        let by_hand = zoom_by_hand.clone();
+        right_click.connect_pressed(move |_, _, _, _| by_hand(release_zoom));
+        zoom_pill_btn.add_controller(right_click);
+        let wheel = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
+        let (by_hand, turned) = (zoom_by_hand.clone(), Cell::new(0.0));
+        wheel.connect_scroll(move |wheel, _, dy| {
+            // Two fingers move it pixel by pixel.
+            let step = if wheel.unit() == gdk4::ScrollUnit::Surface { 30.0 } else { 1.0 };
+            for _ in 0..whole_steps(&turned, dy / step) {
+                by_hand(if dy < 0.0 {
+                    |g, x, y| wheel_zoom(g, x, y, 0.2)
+                } else {
+                    |g, x, y| wheel_zoom(g, x, y, -0.2)
+                });
             }
-            r_area.queue_draw();
-        });
-    }
-    {
-        let st = state.clone();
-        let f_lbl = footer_lbl.clone();
-        let r_area = radar_area.clone();
-        let lock_b = test_zoom_btn.clone();
-        pulse_zoom_btn.connect_clicked(move |_| {
-            let mut g = st.lock();
-            let now = g.now_ms();
-            let cx = g.last_cursor.smooth_x.clamp(0.18, 0.82);
-            let cy = g.last_cursor.smooth_y.clamp(0.18, 0.82);
-            let target_z = g.zoom_cfg.target_zoom;
-            let cur_cfg = g.cursor_cfg.clone();
-            g.cursor_tracker.update(now, cx, cy, true, false, &cur_cfg);
-            g.zoom_engine
-                .trigger_manual_zoom(cx, cy, target_z, now, 1650);
-            g.tick();
-            drop(g);
-            set_btn_text(&lock_b, "Lock zoom");
-            f_lbl.set_text(&format!("Triggered 1.7s Auto-Zoom Pulse ({target_z:.1}×)"));
-            r_area.queue_draw();
-        });
-    }
-    {
-        let st = state.clone();
-        let f_lbl = footer_lbl.clone();
-        let r_area = radar_area.clone();
-        let lock_b = test_zoom_btn.clone();
-        zoom_pill_btn.connect_clicked(move |_| {
-            let mut g = st.lock();
-            let cx = g.last_cursor.smooth_x.clamp(0.18, 0.82);
-            let cy = g.last_cursor.smooth_y.clamp(0.18, 0.82);
-            let target_z = g.zoom_cfg.target_zoom;
-            let locked = g.zoom_engine.toggle_manual_lock(cx, cy, target_z);
-            g.tick();
-            drop(g);
-            if locked {
-                set_btn_text(&lock_b, "Unlock zoom");
-                f_lbl.set_text(&format!("Manual Zoom Locked at {target_z:.1}×"));
-            } else {
-                set_btn_text(&lock_b, "Lock zoom");
-                f_lbl.set_text("Manual Zoom Unlocked (1.0× Wide)");
-            }
-            r_area.queue_draw();
-        });
-    }
-    // Right-click on Top-Bar Zoom Pill -> Reset immediately to 1.0x Wide
-    {
-        let st = state.clone();
-        let f_lbl = footer_lbl.clone();
-        let r_area = radar_area.clone();
-        let lock_b = test_zoom_btn.clone();
-        let pill_rclick = GestureClick::new();
-        pill_rclick.set_button(3);
-        pill_rclick.connect_pressed(move |_, _, _, _| {
-            let mut g = st.lock();
-            g.zoom_engine.release_manual_lock();
-            g.tick();
-            drop(g);
-            set_btn_text(&lock_b, "Lock zoom");
-            f_lbl.set_text("↺ Reset Camera to 1.0× Wide");
-            r_area.queue_draw();
-        });
-        zoom_pill_btn.add_controller(pill_rclick);
-    }
-    // Mouse Scroll Wheel on Top-Bar Zoom Pill -> Smoothly dial manual zoom (1.0x .. 3.2x)
-    {
-        let st = state.clone();
-        let f_lbl = footer_lbl.clone();
-        let r_area = radar_area.clone();
-        let scroll_ctrl = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
-        scroll_ctrl.connect_scroll(move |_, _dx, dy| {
-            let mut g = st.lock();
-            let cx = g.last_cursor.smooth_x.clamp(0.18, 0.82);
-            let cy = g.last_cursor.smooth_y.clamp(0.18, 0.82);
-            let step = if dy < 0.0 { 0.20 } else { -0.20 };
-            let new_z = g.zoom_engine.adjust_manual_zoom_wheel(cx, cy, step);
-            g.tick();
-            drop(g);
-            f_lbl.set_text(&format!("Wheel Zoom -> {new_z:.1}×"));
-            r_area.queue_draw();
             glib::Propagation::Stop
         });
-        zoom_pill_btn.add_controller(scroll_ctrl);
-    }
-    {
-        let st = state.clone();
-        let f_lbl = footer_lbl.clone();
-        let r_area = radar_area.clone();
-        let lock_b = test_zoom_btn.clone();
-        reset_zoom_btn.connect_clicked(move |_| {
-            let mut g = st.lock();
-            g.zoom_engine.release_manual_lock();
-            g.tick();
-            drop(g);
-            set_btn_text(&lock_b, "Lock zoom");
-            f_lbl.set_text("↺ Reset Camera to 1.0× Wide");
-            r_area.queue_draw();
-        });
+        zoom_pill_btn.add_controller(wheel);
     }
     vis_btn_row.append(&test_zoom_btn);
     vis_btn_row.append(&pulse_zoom_btn);
@@ -1561,15 +1796,17 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
     let fit_drawer: Rc<dyn Fn()> = {
         let stack = drawer_stack.clone();
         let scroll = drawer_scroll.clone();
-        let win = window.clone();
+        let (win, shell) = (window.clone(), shell_box.clone());
         Rc::new(move || {
             // Measure the page being shown, not the stack: mid-transition the
             // stack still reports the previous page's size.
             let Some(page) = stack.visible_child() else { return };
             let width = if stack.width() > 0 { stack.width() } else { -1 };
             let (_, natural, _, _) = page.measure(Orientation::Vertical, width);
-            // Room for the top bar, the tabs, the footer, and the island margins.
-            let available = screen_height(&win) - 170;
+            // The bar, the tabs, and the footer, which may grow by a line, with
+            // the same gap below the island as above it.
+            let around = shell.measure(Orientation::Vertical, -1).1 - scroll.measure(Orientation::Vertical, -1).1;
+            let available = screen_height(&win) - around - FOOTER_LINE - 2 * DEFAULT_TOP_MARGIN;
             let height = natural.min(available).max(120);
             // GTK refuses a minimum above the current maximum (and the
             // reverse), so widen the range before narrowing it to `height`.
@@ -1582,7 +1819,7 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
     };
     let tab_track = GtkBox::new(Orientation::Horizontal, 3);
     tab_track.add_css_class("seg-track");
-    let tabs: Vec<(Button, &str)> = [("record", "Record", "record"), ("camera", "Camera & Zoom", "camera")]
+    let tabs: Vec<(Button, &str)> = [("record", "Record", "record"), ("zoom", "Zoom", "camera")]
         .into_iter()
         .map(|(icon_name, label, name)| {
             let b = icon_button(icon_name, label);
@@ -1608,581 +1845,32 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
     drawer_box.append(&drawer_scroll);
 
     drawer_stack.add_named(&crate::studio_panel::build(&state, &footer_lbl), Some("record"));
-    // The live camera sits with the zoom and theme controls it previews.
     let camera_page = GtkBox::new(Orientation::Vertical, 7);
     camera_page.append(&vis_card);
     drawer_stack.add_named(&camera_page, Some("camera"));
 
-    // -------------------------------------------------------------------------
-    // CARD 2: Compact Segmented Controls (Theme, Camera Mode, Depth, Spring)
-    // -------------------------------------------------------------------------
-    let ctrl_card = GtkBox::new(Orientation::Vertical, 6);
-    ctrl_card.add_css_class("bento-card");
-
-    // Theme + Camera Mode in tight segmented tracks
-    let app_cap = Label::new(Some("THEME & CAMERA MODE"));
-    app_cap.add_css_class("section-cap");
-    app_cap.set_halign(Align::Start);
-    ctrl_card.append(&app_cap);
-
-    let app_track = GtkBox::new(Orientation::Horizontal, 3);
-    app_track.add_css_class("seg-track");
-    let t_dark = icon_button("moon", "Obsidian");
-    let t_light = icon_button("sun", "Pearl");
-    t_dark.set_hexpand(true);
-    t_light.set_hexpand(true);
-    let theme_seg_btns = vec![t_dark.clone(), t_light.clone()];
-    set_active_segment(
-        &theme_seg_btns,
-        if is_light_mode.load(Ordering::Relaxed) {
-            1
-        } else {
-            0
-        },
-    );
-    app_track.append(&t_dark);
-    app_track.append(&t_light);
-    ctrl_card.append(&app_track);
-
-    let mode_track = GtkBox::new(Orientation::Horizontal, 3);
-    mode_track.add_css_class("seg-track");
-    let m_follow = Button::with_label("Auto + Combo");
-    let m_combo_only = Button::with_label("Combo Only");
-    let m_click = Button::with_label("Click Zoom");
-    for b in [&m_follow, &m_combo_only, &m_click] {
-        b.set_hexpand(true);
-    }
-    let mode_btns = vec![m_follow.clone(), m_combo_only.clone(), m_click.clone()];
-    set_active_segment(&mode_btns, 0);
-    {
-        let st = state.clone();
-        let btns = mode_btns.clone();
-        let f_lbl = footer_lbl.clone();
-        m_follow.connect_clicked(move |_| {
-            st.lock().zoom_cfg.mode = AutoZoomMode::SmartCursorFollow;
-            set_active_segment(&btns, 0);
-            f_lbl.set_text("✓ Camera Mode: Auto + Combo");
-        });
-    }
-    {
-        let st = state.clone();
-        let btns = mode_btns.clone();
-        let f_lbl = footer_lbl.clone();
-        m_combo_only.connect_clicked(move |_| {
-            st.lock().zoom_cfg.mode = AutoZoomMode::Manual;
-            set_active_segment(&btns, 1);
-            f_lbl.set_text("✓ Camera Mode: Manual Combo Only");
-        });
-    }
-    {
-        let st = state.clone();
-        let btns = mode_btns.clone();
-        let f_lbl = footer_lbl.clone();
-        m_click.connect_clicked(move |_| {
-            st.lock().zoom_cfg.mode = AutoZoomMode::ClickToZoom;
-            set_active_segment(&btns, 2);
-            f_lbl.set_text("✓ Camera Mode: Click-to-Zoom");
-        });
-    }
-    mode_track.append(&m_follow);
-    mode_track.append(&m_combo_only);
-    mode_track.append(&m_click);
-    ctrl_card.append(&mode_track);
-
-    // -------------------------------------------------------------------------
-    // MANUAL ZOOM COMBO & LIVE SELF-REGISTRATION ("Record Combo…")
-    // -------------------------------------------------------------------------
-    let combo_cap = Label::new(Some("MANUAL ZOOM COMBO (MOUSE / KEY / SHAKE)"));
-    combo_cap.add_css_class("section-cap");
-    combo_cap.set_halign(Align::Start);
-    ctrl_card.append(&combo_cap);
-
-    let combo_track = GtkBox::new(Orientation::Horizontal, 3);
-    combo_track.add_css_class("seg-track");
-    let c_shake_mid = icon_button("shake", "Shake");
-    let c_mid = icon_button("mouse", "Middle");
-    let c_ctrl = icon_button("ctrl-click", "Ctrl+Click");
-    let c_dbl = icon_button("double-click", "Double");
-    for b in [&c_shake_mid, &c_mid, &c_ctrl, &c_dbl] {
-        b.set_hexpand(true);
-    }
-    let combo_preset_btns = vec![
-        c_shake_mid.clone(),
-        c_mid.clone(),
-        c_ctrl.clone(),
-        c_dbl.clone(),
-    ];
-    set_active_segment(&combo_preset_btns, 0);
-
-    let record_combo_btn = icon_button("keyboard", "Record combo…");
-    record_combo_btn.set_hexpand(true);
-    record_combo_btn.set_tooltip_text(Some(
-        "Click, then perform ANY mouse click (Middle/Right/Side/Ctrl+Click), key press, or cursor shake to bind!",
-    ));
-
-    let combo_action_btn = icon_button("toggle", "Toggle lock");
-    combo_action_btn.set_tooltip_text(Some(
-        "Switch how your combo behaves: Toggle Lock (stay zoomed as long as you want), Hold to Zoom, or Step 1.8×/2.5×",
-    ));
-
-    let learning_combo = Arc::new(AtomicBool::new(false));
-
-    for (idx, (btn, binding)) in [
-        (c_shake_mid.clone(), ZoomComboBinding::ShakeOrMiddleClick),
-        (c_mid.clone(), ZoomComboBinding::MiddleClick),
-        (c_ctrl.clone(), ZoomComboBinding::CtrlClick),
-        (c_dbl.clone(), ZoomComboBinding::DoubleClick),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let st = state.clone();
-        let btns = combo_preset_btns.clone();
-        let rec_b = record_combo_btn.clone();
-        let learn_flag = learning_combo.clone();
-        let f_lbl = footer_lbl.clone();
-        btn.connect_clicked(move |_| {
-            learn_flag.store(false, Ordering::Relaxed);
-            let short = binding.short_label();
-            st.lock().zoom_cfg.combo_binding = binding.clone();
-            set_active_segment(&btns, idx);
-            set_btn_text(&rec_b, "Record combo…");
-            rec_b.remove_css_class("action-chip");
-            f_lbl.set_text(&format!("✓ Zoom Combo: {short}"));
-        });
-    }
+    let zoom_panel = {
+        let ticker = ticker.clone();
+        Rc::new(crate::zoom_panel::build(&state, &footer_lbl, &window, &vis_btn_row, move || ticker.wake()))
+    };
+    camera_page.append(&zoom_panel.card);
 
     {
-        let learn_flag = learning_combo.clone();
-        let st = state.clone();
-        let f_lbl = footer_lbl.clone();
-        record_combo_btn.connect_clicked(move |btn| {
-            let now_learning = !learn_flag.load(Ordering::Relaxed);
-            learn_flag.store(now_learning, Ordering::Relaxed);
-            if now_learning {
-                set_btn_text(btn, "● Press Key, Click, or Shake…");
-                btn.add_css_class("action-chip");
-                f_lbl.set_text("Listening: Press any key/combo, Mid/Right-click, or Shake cursor!");
-            } else {
-                let lbl = st.lock().zoom_cfg.combo_binding.short_label();
-                set_btn_text(btn, &lbl);
-                f_lbl.set_text(&format!("✓ Zoom Combo: {lbl}"));
-            }
-        });
-    }
-
-    // Window-level mouse click listener for "Record Combo…" AND live custom mouse combo triggering
-    {
-        let learn_flag = learning_combo.clone();
-        let st = state.clone();
-        let btns = combo_preset_btns.clone();
-        let rec_b = record_combo_btn.clone();
-        let f_lbl = footer_lbl.clone();
-        let r_area = radar_area.clone();
-        let bind_click = GestureClick::new();
-        bind_click.set_button(0);
-        bind_click.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        bind_click.connect_pressed(move |gesture, n_press, _, _| {
-            let btn_num = gesture.current_button();
-            let mods = gesture.current_event_state();
-            let ctrl = mods.contains(gdk4::ModifierType::CONTROL_MASK);
-            let alt = mods.contains(gdk4::ModifierType::ALT_MASK);
-            let shift = mods.contains(gdk4::ModifierType::SHIFT_MASK);
-            let super_key = mods.contains(gdk4::ModifierType::SUPER_MASK);
-
-            if !learn_flag.load(Ordering::Relaxed) {
-                // Allow middle-click or modifier+click on the window to trigger manual zoom
-                if btn_num == 2 || (btn_num == 1 && ctrl) {
-                    let mut g = st.lock();
-                    let cx = g.last_cursor.smooth_x.clamp(0.18, 0.82);
-                    let cy = g.last_cursor.smooth_y.clamp(0.18, 0.82);
-                    let tz = g.zoom_cfg.target_zoom;
-                    let locked = g.zoom_engine.toggle_manual_lock(cx, cy, tz);
-                    g.tick();
-                    drop(g);
-                    f_lbl.set_text(if locked {
-                        "Manual Zoom Locked"
-                    } else {
-                        "Manual Zoom Unlocked"
-                    });
-                    r_area.queue_draw();
-                }
-                return;
-            }
-
-            // Plain unmodified single left-click is just clicking the button to toggle learning mode
-            if btn_num == 1 && !ctrl && !alt && !shift && !super_key && n_press < 2 {
-                return;
-            }
-
-            let new_binding = if n_press >= 2 && btn_num == 1 && !ctrl && !alt && !shift {
-                ZoomComboBinding::DoubleClick
-            } else {
-                let mapped_btn = match btn_num {
-                    1 => 1u8,
-                    2 => 2u8,
-                    3 => 3u8,
-                    8 | 9 => 4u8,
-                    _ => 2u8,
-                };
-                let mut parts = Vec::new();
-                if ctrl {
-                    parts.push("⌃ Ctrl");
-                }
-                if alt {
-                    parts.push("⌥ Alt");
-                }
-                if shift {
-                    parts.push("⇧ Shift");
-                }
-                if super_key {
-                    parts.push("⌘ Super");
-                }
-                parts.push(match mapped_btn {
-                    1 => "Click",
-                    2 => "Middle-click",
-                    3 => "Right-click",
-                    _ => "Side button",
-                });
-                let label = parts.join(" + ");
-                ZoomComboBinding::Custom {
-                    ctrl,
-                    alt,
-                    shift,
-                    super_key,
-                    mouse_button: mapped_btn,
-                    keycode: 0,
-                    shake: false,
-                    label,
-                }
-            };
-
-            let lbl = new_binding.short_label();
-            st.lock().zoom_cfg.combo_binding = new_binding;
-            learn_flag.store(false, Ordering::Relaxed);
-            for b in &btns {
-                b.remove_css_class("seg-btn-active");
-                b.add_css_class("seg-btn");
-            }
-            set_btn_text(&rec_b, &lbl);
-            rec_b.add_css_class("action-chip");
-            f_lbl.set_text(&format!("✓ Registered Custom Combo: {lbl}"));
-        });
-        window.add_controller(bind_click);
-    }
-
-    // Window-level keyboard listener for "Record Combo…" AND live keyboard combo triggering
-    {
-        let learn_flag = learning_combo.clone();
-        let st = state.clone();
-        let btns = combo_preset_btns.clone();
-        let rec_b = record_combo_btn.clone();
-        let f_lbl = footer_lbl.clone();
-        let r_area = radar_area.clone();
-        let key_ctrl = EventControllerKey::new();
-        key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        key_ctrl.connect_key_pressed(move |_, keyval, hw_keycode, mods| {
-            let key_name = keyval.name().map(|s| s.to_string()).unwrap_or_default();
-            // Ignore bare modifier presses while waiting for the combo
-            if matches!(
-                key_name.as_str(),
-                "Control_L"
-                    | "Control_R"
-                    | "Shift_L"
-                    | "Shift_R"
-                    | "Alt_L"
-                    | "Alt_R"
-                    | "Super_L"
-                    | "Super_R"
-                    | "Meta_L"
-                    | "Meta_R"
-            ) {
-                return glib::Propagation::Proceed;
-            }
-
-            let ctrl = mods.contains(gdk4::ModifierType::CONTROL_MASK);
-            let alt = mods.contains(gdk4::ModifierType::ALT_MASK);
-            let shift = mods.contains(gdk4::ModifierType::SHIFT_MASK);
-            let super_key = mods.contains(gdk4::ModifierType::SUPER_MASK);
-            let kc = hw_keycode;
-
-            if learn_flag.load(Ordering::Relaxed) {
-                let mut parts = Vec::new();
-                if ctrl {
-                    parts.push("⌃ Ctrl".to_string());
-                }
-                if alt {
-                    parts.push("⌥ Alt".to_string());
-                }
-                if shift {
-                    parts.push("⇧ Shift".to_string());
-                }
-                if super_key {
-                    parts.push("⌘ Super".to_string());
-                }
-                let short_key = if key_name.is_empty() {
-                    format!("Key#{kc}")
-                } else {
-                    key_name.to_uppercase()
-                };
-                parts.push(short_key);
-                let label = parts.join("+");
-                let new_binding = ZoomComboBinding::Custom {
-                    ctrl,
-                    alt,
-                    shift,
-                    super_key,
-                    mouse_button: 0,
-                    keycode: kc,
-                    shake: false,
-                    label: label.clone(),
-                };
-                let disp = new_binding.short_label();
-                st.lock().zoom_cfg.combo_binding = new_binding;
-                learn_flag.store(false, Ordering::Relaxed);
-                for b in &btns {
-                    b.remove_css_class("seg-btn-active");
-                    b.add_css_class("seg-btn");
-                }
-                set_btn_text(&rec_b, &disp);
-                rec_b.add_css_class("action-chip");
-                f_lbl.set_text(&format!("✓ Registered Key Combo: {disp}"));
-                return glib::Propagation::Stop;
-            }
-
-            // If not learning, check if this key matches a custom key binding to toggle zoom immediately
-            let mut g = st.lock();
-            if let ZoomComboBinding::Custom {
-                ctrl: c_req,
-                alt: a_req,
-                shift: s_req,
-                super_key: u_req,
-                mouse_button: 0,
-                keycode: req_kc,
-                ..
-            } = g.zoom_cfg.combo_binding.clone()
-            {
-                if req_kc != 0 && req_kc == kc && (!c_req || ctrl) && (!a_req || alt) && (!s_req || shift) && (!u_req || super_key) {
-                    let cx = g.last_cursor.smooth_x.clamp(0.18, 0.82);
-                    let cy = g.last_cursor.smooth_y.clamp(0.18, 0.82);
-                    let tz = g.zoom_cfg.target_zoom;
-                    let locked = g.zoom_engine.toggle_manual_lock(cx, cy, tz);
-                    g.tick();
-                    drop(g);
-                    f_lbl.set_text(if locked {
-                        "Key Combo -> Zoom Locked"
-                    } else {
-                        "Key Combo -> Zoom Unlocked"
-                    });
-                    r_area.queue_draw();
-                    return glib::Propagation::Stop;
-                }
-            }
-            glib::Propagation::Proceed
-        });
-        window.add_controller(key_ctrl);
-    }
-
-    {
-        let st = state.clone();
-        let f_lbl = footer_lbl.clone();
-        combo_action_btn.connect_clicked(move |btn| {
-            let mut g = st.lock();
-            g.zoom_cfg.combo_action = match g.zoom_cfg.combo_action {
-                ComboActionMode::ToggleLock => ComboActionMode::HoldToZoom,
-                ComboActionMode::HoldToZoom => ComboActionMode::StepCycle,
-                ComboActionMode::StepCycle => ComboActionMode::ToggleLock,
-            };
-            let lbl = g.zoom_cfg.combo_action.label();
-            drop(g);
-            set_btn_text(btn, lbl);
-            f_lbl.set_text(&format!("✓ Combo Behavior: {lbl}"));
-        });
-    }
-
-    combo_track.append(&c_shake_mid);
-    combo_track.append(&c_mid);
-    combo_track.append(&c_ctrl);
-    combo_track.append(&c_dbl);
-    ctrl_card.append(&combo_track);
-
-    let combo_custom_row = GtkBox::new(Orientation::Horizontal, 6);
-    combo_custom_row.append(&record_combo_btn);
-    combo_custom_row.append(&combo_action_btn);
-    ctrl_card.append(&combo_custom_row);
-
-    // Wire Dark / Light Theme toggle across top button + segmented switcher
-    {
-        let shell = shell_box.clone();
-        let t_icon = theme_icon.clone();
-        let r_area = radar_area.clone();
-        let light_flag = is_light_mode.clone();
-        let seg_btns = theme_seg_btns.clone();
-        theme_btn.connect_clicked(move |_| {
-            let next_light = !light_flag.load(Ordering::Relaxed);
-            light_flag.store(next_light, Ordering::Relaxed);
-            if next_light {
+        let (st, shell, area) = (state.clone(), shell_box.clone(), radar_area.clone());
+        let (image, light_flag) = (theme_icon.clone(), is_light_mode.clone());
+        theme_btn.connect_clicked(move |btn| {
+            let light = !light_flag.load(Ordering::Relaxed);
+            light_flag.store(light, Ordering::Relaxed);
+            crate::studio_panel::update(&st, |s| s.light_theme = light);
+            if light {
                 shell.add_css_class("theme-light");
-                t_icon.set_from_file(Some(asset_path("icon-sun.svg")));
-                set_active_segment(&seg_btns, 1);
             } else {
                 shell.remove_css_class("theme-light");
-                t_icon.set_from_file(Some(asset_path("icon-theme.svg")));
-                set_active_segment(&seg_btns, 0);
             }
-            r_area.queue_draw();
+            show_look(btn, &image, light);
+            area.queue_draw();
         });
     }
-    {
-        let shell = shell_box.clone();
-        let t_icon = theme_icon.clone();
-        let r_area = radar_area.clone();
-        let light_flag = is_light_mode.clone();
-        let seg_btns = theme_seg_btns.clone();
-        t_dark.connect_clicked(move |_| {
-            light_flag.store(false, Ordering::Relaxed);
-            shell.remove_css_class("theme-light");
-            t_icon.set_from_file(Some(asset_path("icon-theme.svg")));
-            set_active_segment(&seg_btns, 0);
-            r_area.queue_draw();
-        });
-    }
-    {
-        let shell = shell_box.clone();
-        let t_icon = theme_icon.clone();
-        let r_area = radar_area.clone();
-        let light_flag = is_light_mode.clone();
-        let seg_btns = theme_seg_btns.clone();
-        t_light.connect_clicked(move |_| {
-            light_flag.store(true, Ordering::Relaxed);
-            shell.add_css_class("theme-light");
-            t_icon.set_from_file(Some(asset_path("icon-sun.svg")));
-            set_active_segment(&seg_btns, 1);
-            r_area.queue_draw();
-        });
-    }
-
-    // Zoom Depth & Spring Response
-    let mag_cap = Label::new(Some("ZOOM DEPTH & SPRING RESPONSE"));
-    mag_cap.add_css_class("section-cap");
-    mag_cap.set_halign(Align::Start);
-    ctrl_card.append(&mag_cap);
-
-    let mag_track = GtkBox::new(Orientation::Horizontal, 3);
-    mag_track.add_css_class("seg-track");
-    let z_15 = Button::with_label("1.5×");
-    let z_20 = Button::with_label("2.0× Studio");
-    let z_24 = Button::with_label("2.4×");
-    let z_28 = Button::with_label("2.8× Deep");
-    for b in [&z_15, &z_20, &z_24, &z_28] {
-        b.set_hexpand(true);
-    }
-    let mag_btns = vec![z_15.clone(), z_20.clone(), z_24.clone(), z_28.clone()];
-    set_active_segment(&mag_btns, 1);
-    for (idx, (btn, val)) in [
-        (z_15.clone(), 1.50f32),
-        (z_20.clone(), 2.00f32),
-        (z_24.clone(), 2.40f32),
-        (z_28.clone(), 2.80f32),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let st = state.clone();
-        let btns = mag_btns.clone();
-        let f_lbl = footer_lbl.clone();
-        let r_area = radar_area.clone();
-        btn.connect_clicked(move |_| {
-            let mut g = st.lock();
-            g.zoom_cfg.target_zoom = val;
-            let now = g.now_ms();
-            let cx = g.last_cursor.smooth_x;
-            let cy = g.last_cursor.smooth_y;
-            g.zoom_engine.trigger_manual_zoom(cx, cy, val, now, 1650);
-            g.tick();
-            drop(g);
-            set_active_segment(&btns, idx);
-            f_lbl.set_text(&format!("✓ Zoom Depth: {val:.1}×"));
-            r_area.queue_draw();
-        });
-    }
-    mag_track.append(&z_15);
-    mag_track.append(&z_20);
-    mag_track.append(&z_24);
-    mag_track.append(&z_28);
-    ctrl_card.append(&mag_track);
-
-    let spr_track = GtkBox::new(Orientation::Horizontal, 3);
-    spr_track.add_css_class("seg-track");
-    let s_cinema = Button::with_label("Smooth Glide");
-    let s_natural = Button::with_label("Balanced");
-    let s_snappy = Button::with_label("Snappy");
-    for b in [&s_cinema, &s_natural, &s_snappy] {
-        b.set_hexpand(true);
-    }
-    let spr_btns = vec![s_cinema.clone(), s_natural.clone(), s_snappy.clone()];
-    set_active_segment(&spr_btns, 1);
-    for (idx, (btn, k_val, name)) in [
-        (s_cinema.clone(), 38.0f32, "Smooth Glide"),
-        (s_natural.clone(), 60.0f32, "Balanced"),
-        (s_snappy.clone(), 115.0f32, "Snappy"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let st = state.clone();
-        let btns = spr_btns.clone();
-        let f_lbl = footer_lbl.clone();
-        btn.connect_clicked(move |_| {
-            st.lock().zoom_cfg.spring_stiffness = k_val;
-            set_active_segment(&btns, idx);
-            f_lbl.set_text(&format!("✓ Spring Physics: {name}"));
-        });
-    }
-    spr_track.append(&s_cinema);
-    spr_track.append(&s_natural);
-    spr_track.append(&s_snappy);
-    ctrl_card.append(&spr_track);
-
-    // Toggle Chips
-    let tog_row1 = GtkBox::new(Orientation::Horizontal, 6);
-    let bake_on = state.lock().auto_apply_zoom_on_stop;
-    let chip_bake = Button::with_label(if bake_on {
-        "● Auto-Zoom MP4: ON"
-    } else {
-        "○ Auto-Zoom MP4: OFF"
-    });
-    chip_bake.add_css_class(if bake_on { "toggle-chip-on" } else { "toggle-chip" });
-    chip_bake.set_hexpand(true);
-
-    {
-        let st = state.clone();
-        let f_lbl = footer_lbl.clone();
-        chip_bake.connect_clicked(move |btn| {
-            let mut g = st.lock();
-            g.auto_apply_zoom_on_stop = !g.auto_apply_zoom_on_stop;
-            let on = g.auto_apply_zoom_on_stop;
-            g.zoom_cfg.enabled = on;
-            g.settings.auto_zoom = on;
-            g.settings.save();
-            drop(g);
-            if on {
-                set_btn_text(btn, "● Auto-Zoom MP4: ON");
-                btn.remove_css_class("toggle-chip");
-                btn.add_css_class("toggle-chip-on");
-                f_lbl.set_text("✓ Auto-Zoom MP4 Post-Pass: ON");
-            } else {
-                set_btn_text(btn, "○ Auto-Zoom MP4: OFF");
-                btn.remove_css_class("toggle-chip-on");
-                btn.add_css_class("toggle-chip");
-                f_lbl.set_text("○ Auto-Zoom MP4 Post-Pass: OFF (Raw MP4)");
-            }
-        });
-    }
-    tog_row1.append(&chip_bake);
-    ctrl_card.append(&tog_row1);
-
-    camera_page.append(&ctrl_card);
 
     // Bottom Status & Quick Open Bar
     let footer_row = GtkBox::new(Orientation::Horizontal, 6);
@@ -2190,7 +1878,9 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
 
     let play_last_btn = icon_button("play", "Play latest");
     play_last_btn.add_css_class("action-chip");
+    play_last_btn.set_tooltip_text(Some("Plays the video that was made last"));
     let open_videos_btn = icon_button("folder", "Videos");
+    open_videos_btn.set_tooltip_text(Some("Opens the folder with your recordings"));
 
     footer_row.append(&footer_lbl);
     footer_row.append(&play_last_btn);
@@ -2206,41 +1896,79 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
         });
     }
     window.set_child(Some(&shell_box));
-    let keep_island_on_screen = install_island_drag(&window, &top_row, &brand_box, layer_shell);
+    let keep_on_screen = install_island_drag(&window, &top_row, &brand_box, layer_shell);
+    // Lets the window shrink to what the bar shows now, and pulls it back on
+    // screen once that has happened.
+    let refit: Rc<dyn Fn()> = {
+        let win = window.clone();
+        Rc::new(move || {
+            win.set_default_size(1, 1);
+            let keep_on_screen = keep_on_screen.clone();
+            glib::timeout_add_local_once(Duration::from_millis(80), move || keep_on_screen());
+        })
+    };
 
     // =========================================================================
     // MORPHING & NON-BLOCKING RECORDING HANDLERS
     // =========================================================================
     {
         let drw = drawer_box.clone();
-        let win = window.clone();
-        let keep_on_screen = keep_island_on_screen.clone();
-        let fit = fit_drawer.clone();
+        let (fit, refit) = (fit_drawer.clone(), refit.clone());
         expand_btn.connect_clicked(move |btn| {
             let expand = !drw.is_visible();
             drw.set_visible(expand);
+            mark_open(btn, expand);
             if expand {
                 fit();
             }
-            let keep_on_screen = keep_on_screen.clone();
-            glib::timeout_add_local_once(Duration::from_millis(80), move || keep_on_screen());
-            if expand {
-                set_btn_text(btn, "Studio ▴");
-                btn.remove_css_class("studio-pill");
-                btn.add_css_class("studio-pill-open");
-            } else {
-                set_btn_text(btn, "Studio ▾");
-                btn.remove_css_class("studio-pill-open");
-                btn.add_css_class("studio-pill");
-                win.set_default_size(1, 1);
-            }
+            refit();
         });
     }
+    if let Some(layer) = layer_shell {
+        let pointer = EventControllerMotion::new();
+        pointer.connect_enter(move |_, _, _| layer.may_take_keyboard(true));
+        window.add_controller(pointer);
+    }
+    // Escape closes the drawer, unless something in it needs the key first.
+    {
+        let (drw, expand) = (drawer_box.clone(), expand_btn.clone());
+        let typed = EventControllerKey::new();
+        typed.connect_key_pressed(move |_, key, _, _| {
+            if key != gdk4::Key::Escape || !drw.is_visible() {
+                return glib::Propagation::Proceed;
+            }
+            expand.emit_clicked();
+            expand.grab_focus();
+            glib::Propagation::Stop
+        });
+        window.add_controller(typed);
+    }
+    // A button that was clicked does not keep the keyboard: the next Space
+    // would press it again.
+    for button in [
+        &zoom_pill_btn, &ai_btn, &retake_btn, &resume_btn, &pause_btn, &rec_btn, &replay_btn, &clip_btn,
+        &replay_stop_btn, &edit_btn, &theme_btn, &expand_btn, &close_btn,
+    ]
+    .into_iter()
+    .chain(&scene_btns)
+    {
+        button.set_focus_on_click(false);
+    }
 
-    let bg_zoom_busy = Arc::new(AtomicBool::new(false));
-    let render_progress = Arc::new(AtomicU32::new(0));
-    let save_result: Arc<parking_lot::Mutex<Option<Result<PathBuf, String>>>> =
-        Arc::new(parking_lot::Mutex::new(None));
+    let status = Status { bar: status_lbl.clone(), footer: footer_lbl.clone() };
+    let at_work = AtWork::default();
+    // The recorder ends as soon as nothing is at work any more.
+    let quitting = Rc::new(Cell::new(false));
+    // The bar has lost its monitor and is about to come back on another one.
+    let displaced = Rc::new(Cell::new(false));
+    // Somebody asked for the bar while "Hide bar" kept it away. It stays until
+    // the recording ends.
+    let called_back = Rc::new(Cell::new(false));
+
+    let (bg_zoom_busy, render_progress, save_result) = {
+        let g = state.lock();
+        (g.saving.clone(), g.save_progress.clone(), g.finished.clone())
+    };
 
     // Switches the island between its idle and recording looks.
     // While recording the island shrinks to a small pill (status, zoom, Stop)
@@ -2251,31 +1979,29 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
         let r_btn = rec_btn.clone();
         let shell = shell_box.clone();
         let s_lbl = status_lbl.clone();
-        let extras = [theme_btn.clone(), expand_btn.clone(), close_btn.clone(), edit_btn.clone()];
+        let extras = [theme_btn.clone(), expand_btn.clone(), close_btn.clone()];
+        let (edit, can_edit) = (edit_btn.clone(), can_edit.clone());
         let drw = drawer_box.clone();
-        let win = window.clone();
-        let keep_on_screen = keep_island_on_screen.clone();
+        let (refit, win) = (refit.clone(), window.clone());
         Rc::new(move |recording: bool| {
-            for b in &extras[..3] {
+            if recording {
+                // Space and Enter are for the app that is recorded. They must
+                // not press Stop, nor what GTK would focus once the buttons go.
+                GtkWindowExt::set_focus(&win, None::<&gtk4::Widget>);
+            }
+            for b in &extras {
                 b.set_visible(!recording);
             }
-            if recording {
-                extras[3].set_visible(false);
-            }
+            edit.set_visible(!recording && can_edit.get());
             if recording && drw.is_visible() {
                 drw.set_visible(false);
-                set_btn_text(&extras[1], "Studio ▾");
-                extras[1].remove_css_class("studio-pill-open");
-                extras[1].add_css_class("studio-pill");
+                mark_open(&extras[1], false);
             }
             r_lbl.set_visible(!recording);
-            win.set_default_size(1, 1);
-            let keep_on_screen = keep_on_screen.clone();
-            glib::timeout_add_local_once(Duration::from_millis(80), move || keep_on_screen());
+            refit();
             if recording {
                 r_icon.set_from_file(Some(asset_path("icon-stop.svg")));
                 r_lbl.set_text("Stop");
-                r_btn.set_tooltip_text(Some("Stop recording"));
                 r_btn.remove_css_class("shutter-rec");
                 r_btn.add_css_class("shutter-stop");
                 s_lbl.remove_css_class("island-title");
@@ -2285,7 +2011,6 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
             } else {
                 r_icon.set_from_file(Some(asset_path("icon-record.svg")));
                 r_lbl.set_text("Record");
-                r_btn.set_tooltip_text(Some("Start recording"));
                 r_btn.remove_css_class("shutter-stop");
                 r_btn.add_css_class("shutter-rec");
                 shell.remove_css_class("island-shell-rec");
@@ -2296,32 +2021,65 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
         })
     };
 
-    // Stops the capture and finalizes, zooms, and frames it on a worker
-    // thread; the 16 ms tick reports the result. `failure` is set when the
-    // capture died on its own.
-    let stop_and_save: Rc<dyn Fn(Option<String>)> = {
-        let st = state.clone();
-        let s_lbl = status_lbl.clone();
-        let footer = footer_lbl.clone();
+    // Set while a cancelled recording lets go of the screen and the camera.
+    let letting_go = Arc::new(AtomicBool::new(false));
+    // Record was pressed meanwhile.
+    let start_next = Rc::new(Cell::new(false));
+    // Ends the recording on a worker thread. The tick reports the video; one
+    // that has not begun yet is dropped. `failure` is set when the capture
+    // ended on its own.
+    let end_recording: Rc<dyn Fn(Option<String>)> = {
+        let (st, app) = (state.clone(), app.clone());
+        let status = status.clone();
         let busy_flag = bg_zoom_busy.clone();
         let progress = render_progress.clone();
         let slot = save_result.clone();
         let show_recording = show_recording.clone();
+        let (at_work, letting_go) = (at_work.clone(), letting_go.clone());
         Rc::new(move |failure: Option<String>| {
-            let Some(job) = st.lock().take_recording() else {
-                return;
+            // Everybody else sees either the recording or that it is being
+            // saved, never a recorder that has nothing to do.
+            let (job, begun, live) = {
+                let mut g = st.lock();
+                let begun = g.has_begun();
+                let Some(job) = g.take_recording() else { return };
+                // A lock belongs to the video it was made in.
+                g.zoom_engine.release_manual_lock();
+                if begun {
+                    busy_flag.store(true, Ordering::Relaxed);
+                }
+                (job, begun, g.live.clone())
             };
             show_recording(false);
-            s_lbl.set_text("Saving…");
-            footer.set_text(&match &failure {
-                Some(reason) => format!("Capture stopped: {reason}"),
-                None => "Finalizing the recording…".to_string(),
-            });
-            busy_flag.store(true, Ordering::Relaxed);
+            app.withdraw_notification("camera-failed");
+            let working = at_work.begin();
+            if !begun {
+                match failure {
+                    Some(reason) => {
+                        status.tell(&format!("Not started: {reason}"));
+                        live.emit(true, None, "save_failed", serde_json::json!({ "reason": reason }));
+                        st.lock().last_error = Some(reason);
+                    }
+                    None => status.set("HyperGSR", "Recording cancelled"),
+                }
+                letting_go.store(true, Ordering::Relaxed);
+                let letting_go = letting_go.clone();
+                std::thread::spawn(move || {
+                    job.discard();
+                    letting_go.store(false, Ordering::Relaxed);
+                    drop(working);
+                });
+                return;
+            }
+            status.set("Saving…", "Finishing the video…");
+            if let Some(reason) = failure {
+                let note = gio::Notification::new("The recording has ended");
+                note.set_body(Some(&format!("{reason}. What was recorded until then is being saved.")));
+                note.set_priority(gio::NotificationPriority::Urgent);
+                app.send_notification(Some("recording-ended"), &note);
+            }
             progress.store(0, Ordering::Relaxed);
-            let busy_bg = busy_flag.clone();
-            let progress = progress.clone();
-            let slot = slot.clone();
+            let (busy_bg, progress, slot) = (busy_flag.clone(), progress.clone(), slot.clone());
             std::thread::spawn(move || {
                 // Whatever happens in the render, the island must leave "Saving…".
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2331,62 +2089,89 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
                 .map_err(|e| format!("{e:#}"));
                 *slot.lock() = Some(result);
                 busy_bg.store(false, Ordering::Relaxed);
+                drop(working);
             });
         })
     };
 
-    {
+    // Starts a recording, or ends the one that runs.
+    let press_record: Rc<dyn Fn()> = {
         let st = state.clone();
-        let s_lbl = status_lbl.clone();
-        let footer = footer_lbl.clone();
+        let status = status.clone();
         let busy_flag = bg_zoom_busy.clone();
         let show_recording = show_recording.clone();
-        let stop_and_save = stop_and_save.clone();
-        // Set while a cancelled recording lets go of the screen and camera.
-        let discarding = Arc::new(AtomicBool::new(false));
-
-        rec_btn.connect_clicked(move |_| {
-            if busy_flag.load(Ordering::Relaxed) {
-                footer.set_text("Still saving the last recording…");
-                return;
-            }
-            if discarding.load(Ordering::Relaxed) {
-                footer.set_text("Still closing the cancelled recording…");
-                return;
-            }
-            if st.lock().countdown_left().is_some() {
-                // Stopping before the countdown ends cancels the recording.
-                let Some(job) = st.lock().take_recording() else { return };
-                show_recording(false);
-                s_lbl.remove_css_class("island-countdown");
-                s_lbl.set_text("HyperGSR");
-                footer.set_text("Recording cancelled");
-                discarding.store(true, Ordering::Relaxed);
-                let discarding = discarding.clone();
-                std::thread::spawn(move || {
-                    job.discard();
-                    discarding.store(false, Ordering::Relaxed);
-                });
-                return;
-            }
+        let end_recording = end_recording.clone();
+        let (letting_go, start_next, ticker) = (letting_go.clone(), start_next.clone(), ticker.clone());
+        Rc::new(move || {
+            ticker.wake();
             if st.lock().is_recording() {
-                stop_and_save(None);
+                end_recording(None);
                 return;
             }
+            if busy_flag.load(Ordering::Relaxed) {
+                return;
+            }
+            if letting_go.load(Ordering::Relaxed) {
+                status.set("One moment…", "Still letting go of the screen and the camera");
+                start_next.set(true);
+                return;
+            }
+            // Or the press that waited for this would stop it again.
+            start_next.set(false);
             let started = st.lock().start_recording();
             match started {
                 Ok(_) => {
                     // The bar stays where it is, above every window, while recording.
                     show_recording(true);
-                    s_lbl.set_text("Starting…");
-                    footer.set_text("● Waiting for the screen share to start…");
+                    status.set("Starting…", "Waiting for the screen share to start…");
                 }
                 Err(err) => {
-                    s_lbl.set_text("HyperGSR");
-                    footer.set_text(&format!("{err:#}"));
+                    status.tell(&format!("Not started: {err:#}"));
+                    st.lock().last_error = Some(format!("{err:#}"));
                 }
             }
+        })
+    };
+    {
+        let (press_record, last) = (press_record.clone(), Cell::new(None::<Instant>));
+        rec_btn.connect_clicked(move |_| {
+            // The second half of a double click would end what the first began.
+            let double_click = gtk4::Settings::default().map_or(400, |s| s.gtk_double_click_time());
+            if last.get().is_some_and(|at| at.elapsed().as_millis() < double_click as u128) {
+                return;
+            }
+            last.set(Some(Instant::now()));
+            press_record();
         });
+    }
+
+    {
+        let st = state.clone();
+        retake_btn.connect_clicked(move |_| {
+            let live = st.lock().live.clone();
+            live.retake(&st, "speaker");
+        });
+        // Click: pause and ask. Right click: send it away.
+        let st = state.clone();
+        ai_btn.connect_clicked(move |_| {
+            let (live, t, paused) = {
+                let mut g = st.lock();
+                let paused = g.phase() == Phase::Recording && g.toggle_pause();
+                (g.live.clone(), g.is_recording().then(|| f64::from(g.recording_elapsed_sec())), paused)
+            };
+            live.emit(true, t, "ask", serde_json::json!({ "paused_for_it": paused }));
+        });
+        let away = gtk4::GestureClick::new();
+        away.set_button(3);
+        let (st, footer) = (state.clone(), footer_lbl.clone());
+        away.connect_pressed(move |click, _, _, _| {
+            // Or the window's own menu opens over it.
+            click.set_state(gtk4::EventSequenceState::Claimed);
+            let live = st.lock().live.clone();
+            live.send_agents_away();
+            footer.set_text("○ The AI agent was sent away. Choose Ask first or Always to let it back in");
+        });
+        ai_btn.add_controller(away);
     }
 
     {
@@ -2417,23 +2202,17 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
         let st = state.clone();
         let app = app.clone();
         edit_btn.connect_clicked(move |_| {
-            let file = {
-                let g = st.lock();
-                g.last_saved_file.as_ref().map(PathBuf::from).filter(|p| p.is_file()).or_else(|| latest_recording(&g.videos_dir))
-            };
-            if let Some(file) = file {
+            if let Some(file) = latest_video(&st) {
                 crate::editor::open(&app, &file);
             }
         });
     }
     // Instant replay. The buffer's look reuses the recording one.
     let clip_slot: Arc<parking_lot::Mutex<Option<Result<PathBuf, String>>>> = Arc::default();
-    // Set while a clip is being written, so quitting waits for it.
-    let clip_busy = Arc::new(AtomicBool::new(false));
     let show_replay: Rc<dyn Fn(bool)> = {
         let show_recording = show_recording.clone();
-        let (rec, replay, clip, stop, edit) =
-            (rec_btn.clone(), replay_btn.clone(), clip_btn.clone(), replay_stop_btn.clone(), edit_btn.clone());
+        let (rec, replay, clip, stop) =
+            (rec_btn.clone(), replay_btn.clone(), clip_btn.clone(), replay_stop_btn.clone());
         let s_lbl = status_lbl.clone();
         Rc::new(move |on: bool| {
             show_recording(on);
@@ -2441,15 +2220,13 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
             replay.set_visible(!on);
             clip.set_visible(on);
             stop.set_visible(on);
-            if on {
-                edit.set_visible(false);
-            }
             s_lbl.set_text(if on { "Starting…" } else { "HyperGSR" });
         })
     };
     {
         let st = state.clone();
         let footer = footer_lbl.clone();
+        let status = status.clone();
         let show_replay = show_replay.clone();
         replay_btn.connect_clicked(move |_| {
             let started = st.lock().start_replay();
@@ -2463,7 +2240,7 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
                         keep
                     ));
                 }
-                Err(err) => footer.set_text(&format!("{err:#}")),
+                Err(err) => status.tell(&format!("Replay not started: {err:#}")),
             }
         });
     }
@@ -2472,37 +2249,44 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
         let footer = footer_lbl.clone();
         let s_lbl = status_lbl.clone();
         let slot = clip_slot.clone();
-        let clip_busy = clip_busy.clone();
+        let at_work = at_work.clone();
         clip_btn.connect_clicked(move |btn| {
+            // The shortcut presses it also while a clip is being saved.
+            if !btn.is_sensitive() {
+                return;
+            }
             let clip = st.lock().replay_clip();
             match clip {
                 Ok(clip) => {
                     btn.set_sensitive(false);
                     s_lbl.set_text("Saving clip…");
-                    let slot = slot.clone();
-                    clip_busy.store(true, Ordering::Relaxed);
-                    let clip_busy = clip_busy.clone();
+                    let (slot, working) = (slot.clone(), at_work.begin());
                     std::thread::spawn(move || {
                         *slot.lock() = Some(clip.save().map_err(|e| format!("{e:#}")));
-                        clip_busy.store(false, Ordering::Relaxed);
+                        drop(working);
                     });
                 }
                 Err(err) => footer.set_text(&format!("{err:#}")),
             }
         });
     }
-    {
+    let end_replay: Rc<dyn Fn()> = {
         let st = state.clone();
         let show_replay = show_replay.clone();
-        let edit = edit_btn.clone();
-        replay_stop_btn.connect_clicked(move |_| {
-            let replay = st.lock().take_replay();
-            if let Some(replay) = replay {
-                std::thread::spawn(move || replay.stop());
-            }
+        let at_work = at_work.clone();
+        Rc::new(move || {
+            let Some(replay) = st.lock().take_replay() else { return };
+            let working = at_work.begin();
+            std::thread::spawn(move || {
+                replay.stop();
+                drop(working);
+            });
             show_replay(false);
-            edit.set_visible(latest_recording(&st.lock().videos_dir).is_some());
-        });
+        })
+    };
+    {
+        let end_replay = end_replay.clone();
+        replay_stop_btn.connect_clicked(move |_| end_replay());
     }
 
     // `hypergsr --edit <video>` with an island already running.
@@ -2516,7 +2300,7 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
         });
         app.add_action(&action);
     }
-    if let Some(path) = std::env::var_os("HYPERGSR_EDIT") {
+    if let Some(path) = std::env::var_os("HYPERGSR_EDIT").filter(|_| first) {
         let app = app.clone();
         glib::idle_add_local_once(move || crate::editor::open(&app, Path::new(&path)));
     }
@@ -2525,7 +2309,7 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
     // shortcuts) land here.
     {
         let action = gio::SimpleAction::new("toggle-record", None);
-        let rec = rec_btn.clone();
+        let press_record = press_record.clone();
         let clip = clip_btn.clone();
         let st = state.clone();
         // While instant replay runs, the start/stop shortcut saves a clip.
@@ -2533,136 +2317,208 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
             if st.lock().replay_active() {
                 clip.emit_clicked();
             } else {
-                rec.emit_clicked();
+                press_record();
             }
         });
         app.add_action(&action);
-        let action = gio::SimpleAction::new("pause-record", None);
-        let pause = pause_btn.clone();
-        action.connect_activate(move |_, _| {
-            if pause.is_visible() {
-                pause.emit_clicked();
+        // For notifications, which may be pressed long after the recording.
+        let action = gio::SimpleAction::new("stop-record", None);
+        let end_recording = end_recording.clone();
+        action.connect_activate(move |_, _| end_recording(None));
+        app.add_action(&action);
+        // `--toggle-camera` and `--scene <name>`.
+        let action = gio::SimpleAction::new("toggle-camera", None);
+        let st = state.clone();
+        action.connect_activate(move |_, _| st.lock().toggle_camera());
+        app.add_action(&action);
+        let action = gio::SimpleAction::new("scene", Some(glib::VariantTy::STRING));
+        let st = state.clone();
+        action.connect_activate(move |_, param| {
+            let layout = param.and_then(|p| p.get::<String>()).and_then(|n| CameraLayout::parse(&n));
+            if let Some(layout) = layout {
+                st.lock().set_scene(layout);
             }
         });
         app.add_action(&action);
+        let action = gio::SimpleAction::new("camera-check", None);
+        let (st, app2) = (state.clone(), app.clone());
+        action.connect_activate(move |_, _| crate::camera_check::open(&app2, &st));
+        app.add_action(&action);
+        let action = gio::SimpleAction::new("prompter", None);
+        let (st, app2) = (state.clone(), app.clone());
+        action.connect_activate(move |_, _| crate::prompter::toggle(&app2, &st));
+        app.add_action(&action);
+        // Each presses its button when the bar offers it, and pausing the one
+        // that goes on after a break. `is_visible` would not do: it is false
+        // for every button while "Hide bar" hides the window.
+        for (name, buttons) in [
+            ("retake", vec![retake_btn.clone()]),
+            ("ask-ai", vec![ai_btn.clone()]),
+            ("pause-record", vec![pause_btn.clone(), resume_btn.clone()]),
+        ] {
+            let action = gio::SimpleAction::new(name, None);
+            action.connect_activate(move |_, _| {
+                if let Some(button) = buttons.iter().find(|b| b.get_visible()) {
+                    button.emit_clicked();
+                }
+            });
+            app.add_action(&action);
+        }
+        if std::env::var_os("HYPERGSR_PROMPTER_SHOT").is_some() {
+            let app = app.clone();
+            glib::idle_add_local_once(move || app.activate_action("prompter", None));
+        }
     }
-    if std::env::var("HYPERGSR_START_REPLAY").as_deref() == Ok("1") {
+    if first && std::env::var("HYPERGSR_START_REPLAY").as_deref() == Ok("1") {
         let replay = replay_btn.clone();
         glib::timeout_add_local_once(Duration::from_millis(700), move || replay.emit_clicked());
     }
-    if std::env::var("HYPERGSR_START_RECORDING").as_deref() == Ok("1") {
-        let rec = rec_btn.clone();
-        glib::timeout_add_local_once(Duration::from_millis(700), move || rec.emit_clicked());
+    if first && std::env::var("HYPERGSR_START_RECORDING").as_deref() == Ok("1") {
+        let press_record = press_record.clone();
+        glib::timeout_add_local_once(Duration::from_millis(700), move || press_record());
     }
 
     {
-        let st = state.clone();
-        play_last_btn.connect_clicked(move |_| {
-            let g = st.lock();
-            if let Some(ref last) = g.last_saved_file {
-                let _ = std::process::Command::new("xdg-open").arg(last).spawn();
-            } else {
-                let _ = std::process::Command::new("xdg-open")
-                    .arg(&g.videos_dir)
-                    .spawn();
+        let (st, footer) = (state.clone(), footer_lbl.clone());
+        play_last_btn.connect_clicked(move |_| match newest([crate::editor::last_export(), latest_video(&st)]) {
+            Some(file) => {
+                let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                footer.set_text(&format!("Opening {name}"));
+                open_outside(file, &footer);
             }
+            None => footer.set_text("There is no recording yet"),
         });
     }
 
     {
-        let st = state.clone();
-        open_videos_btn.connect_clicked(move |_| {
-            let dir = st.lock().videos_dir.clone();
-            let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
-        });
+        let (st, footer) = (state.clone(), footer_lbl.clone());
+        open_videos_btn.connect_clicked(move |_| open_outside(st.lock().videos_dir.clone(), &footer));
     }
 
-    {
-        let st = state.clone();
-        let win = window.clone();
-        let busy_flag = bg_zoom_busy.clone();
-        let clip_busy = clip_busy.clone();
-        close_btn.connect_clicked(move |_| {
-            // Save a running recording, and let a render or a clip in
-            // progress finish, before quitting; the island hides at once.
-            // Instant replay just stops.
-            let replay = st.lock().take_replay();
-            let job = st.lock().take_recording();
-            let busy = || busy_flag.load(Ordering::Relaxed) || clip_busy.load(Ordering::Relaxed);
-            if job.is_none() && replay.is_none() && !busy() {
-                win.close();
-                return;
+    // Ends the recorder once whatever it records or writes is saved. The bar
+    // is gone at once; launching HyperGSR again brings it back.
+    let quit: Rc<dyn Fn()> = {
+        let app = app.clone();
+        let (quitting, busy_flag, ticker) = (quitting.clone(), bg_zoom_busy.clone(), ticker.clone());
+        let end_recording = end_recording.clone();
+        Rc::new(move || {
+            quitting.set(true);
+            end_recording(None);
+            end_replay();
+            if busy_flag.load(Ordering::Relaxed) {
+                let note = gio::Notification::new("Saving your video");
+                note.set_body(Some("HyperGSR closes when it is done."));
+                app.send_notification(Some("quitting"), &note);
             }
-            win.set_visible(false);
-            let (tx, rx) = std::sync::mpsc::channel::<()>();
-            std::thread::spawn(move || {
-                if let Some(replay) = replay {
-                    replay.stop();
-                }
-                if let Some(job) = job {
-                    let saved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        job.complete(&AtomicU32::new(0))
-                    }));
-                    if !matches!(saved, Ok(Ok(_))) {
-                        eprintln!("[HyperGSR] Could not save the recording");
-                    }
-                }
-                let _ = tx.send(());
-            });
-            let win = win.clone();
-            let busy_flag = busy_flag.clone();
-            let clip_busy = clip_busy.clone();
-            let mut saved = false;
-            glib::timeout_add_local(Duration::from_millis(100), move || {
-                saved = saved || !matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
-                if !saved || busy_flag.load(Ordering::Relaxed) || clip_busy.load(Ordering::Relaxed) {
-                    return ControlFlow::Continue;
-                }
-                win.close();
-                ControlFlow::Break
-            });
+            ticker.wake();
+        })
+    };
+    {
+        let quit = quit.clone();
+        close_btn.connect_clicked(move |_| quit());
+    }
+    crate::catch_end_signals();
+    {
+        let action = gio::SimpleAction::new("show", None);
+        let (quitting, called_back, st) = (quitting.clone(), called_back.clone(), state.clone());
+        let (win, ticker) = (window.clone(), ticker.clone());
+        action.connect_activate(move |_, _| {
+            quitting.set(false);
+            called_back.set(st.lock().is_recording());
+            win.present();
+            ticker.wake();
         });
+        app.add_action(&action);
     }
 
-    // Closing the window any other way (Alt+F4, the compositor) saves first too.
     {
         let st = state.clone();
-        let busy_flag = bg_zoom_busy.clone();
-        let close_btn = close_btn.clone();
-        let clip_busy = clip_busy.clone();
+        let (quitting, busy_flag, at_work) = (quitting.clone(), bg_zoom_busy.clone(), at_work.clone());
+        let (ticker, quit, displaced, app) = (ticker.clone(), quit.clone(), displaced.clone(), app.clone());
+        // The desktop drops a layer together with its monitor. GTK does not
+        // notice, or takes it for a wish to close: the bar has to come back
+        // on another monitor by itself, or a recording runs on without it.
+        let move_over: Rc<dyn Fn()> = {
+            let ticker = ticker.clone();
+            Rc::new(move || {
+                displaced.set(true);
+                ticker.wake();
+                let (displaced, ticker) = (displaced.clone(), ticker.clone());
+                glib::timeout_add_local_once(Duration::from_secs(1), move || {
+                    displaced.set(false);
+                    ticker.wake();
+                });
+            })
+        };
+        let layered = layer_shell.is_some();
+        if layered {
+            let (win, move_over) = (window.clone(), move_over.clone());
+            WidgetExt::display(&window).monitors().connect_items_changed(move |_, _, removed, _| {
+                if removed > 0 && win.is_mapped() && monitor_size(&win).is_none() {
+                    move_over();
+                }
+            });
+        }
         window.connect_close_request(move |_| {
-            let pending = {
-                let g = st.lock();
-                g.is_recording() || g.replay_active()
-            } || busy_flag.load(Ordering::Relaxed)
-                || clip_busy.load(Ordering::Relaxed);
-            if pending {
-                close_btn.emit_clicked();
-                return glib::Propagation::Stop;
+            if quitting.get() {
+                let busy = busy_flag.load(Ordering::Relaxed) || at_work.any() || st.lock().is_recording();
+                if busy {
+                    return glib::Propagation::Stop;
+                }
+                // Its helper windows would keep the app running without it.
+                crate::prompter::close();
+                crate::camera_check::release();
+                crate::region_select::cancel();
+                crate::agent::close();
+                crate::agent_ui::close(&app);
+                // An open editor keeps the app running without the bar. It has
+                // to be there again before anything is recorded.
+                ticker.stop();
+                let start = gio::SimpleAction::new("toggle-record", None);
+                let app2 = app.clone();
+                start.connect_activate(move |_, _| {
+                    app2.activate();
+                    app2.activate_action("toggle-record", None);
+                });
+                app.add_action(&start);
+                return glib::Propagation::Proceed;
             }
-            glib::Propagation::Proceed
+            if layered {
+                move_over();
+            } else {
+                quit();
+            }
+            glib::Propagation::Stop
         });
     }
 
-    // 16ms (60 Hz) High-Frequency Non-blocking Telemetry Tick
+    // Whatever is pressed shows at once.
+    for button in [
+        &resume_btn, &pause_btn, &retake_btn, &ai_btn, &replay_btn, &clip_btn, &replay_stop_btn, &expand_btn,
+    ]
+    .into_iter()
+    .chain(&tab_btns)
+    {
+        let ticker = ticker.clone();
+        button.connect_clicked(move |_| ticker.wake());
+    }
+
     {
         let st = state.clone();
         let z_lbl = zoom_pill_lbl.clone();
         let z_btn = zoom_pill_btn.clone();
-        let c_lbl = coord_lbl.clone();
+        let lock_b = test_zoom_btn.clone();
+        let zoom_lbl = zoom_lbl.clone();
         let s_lbl = status_lbl.clone();
         let f_lbl = footer_lbl.clone();
-        let drw = drawer_box.clone();
+        let camera_page = camera_page.clone();
         let r_area = radar_area.clone();
-        let wave = wave_indicator.clone();
-        let z_hist = zoom_history.clone();
+        let (wave, wave_area) = (wave.clone(), wave_indicator.clone());
         let busy_flag = bg_zoom_busy.clone();
         let progress = render_progress.clone();
         let slot = save_result.clone();
-        let stop_and_save = stop_and_save.clone();
-        let learn_flag = learning_combo.clone();
-        let rec_combo_b = record_combo_btn.clone();
-        let preset_btns = combo_preset_btns.clone();
+        let rec_b = rec_btn.clone();
+        let zoom_panel = zoom_panel.clone();
         let resume_b = resume_btn.clone();
         let edit_b = edit_btn.clone();
         let replay_b = replay_btn.clone();
@@ -2672,173 +2528,210 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
         let pause_b = pause_btn.clone();
         let pause_icon = pause_icon.clone();
         let mut last_pause_state = (false, false);
+        let scenes = scene_track.clone();
+        let scene_btns = scene_btns.clone();
+        let mut last_scene: Option<CameraLayout> = None;
+        // Why the running recording goes on without its camera.
+        let mut camera_lost: Option<String> = None;
+        let live = state.lock().live.clone();
+        let (retake_b, ai_b) = (retake_btn.clone(), ai_btn.clone());
+        let drawer_stack = drawer_stack.clone();
+        let mut last_changes = 0;
+        let mut last_helper: Option<String> = None;
         let mut hidden = false;
         let mut notified = false;
         let win = window.clone();
-        let keep_on_screen = keep_island_on_screen.clone();
+        let refit = refit.clone();
         let app_n = app.clone();
         let mut last_paused: Option<String> = None;
-        let mut last_z_str = String::new();
-        let mut last_c_str = String::new();
-        let mut last_s_str = String::new();
+        let mut last_beat = None;
+        let mut last_room = None;
+        let mut last_deed = None;
+        let mut last_zooms = None;
         let mut was_zoomed = false;
-        let mut ui_div = 0u32;
-        let mut idle_div = 0u32;
+        let mut was_locked = false;
+        let (mut odd, mut told_to_end) = (false, false);
+        // The buttons next to it must not move with what it says.
+        let widest = ["0.0× Locked", "0.0× By hand", "0.0× On click"].map(|text| width_of(&z_lbl, text));
+        z_lbl.set_width_request(widest.into_iter().max().unwrap_or(-1));
 
-        glib::timeout_add_local(Duration::from_millis(16), move || {
-            // Idle and collapsed, nothing on screen needs 60 Hz: poll at ~15 Hz
-            // to keep the recorder's background cost negligible.
-            idle_div = idle_div.wrapping_add(1);
-            let hot = drw.is_visible()
-                || learn_flag.load(Ordering::Relaxed)
-                || busy_flag.load(Ordering::Relaxed);
-            let Some(mut g) = st.try_lock() else {
-                return ControlFlow::Continue;
-            };
-            if !hot && !g.is_recording() && !idle_div.is_multiple_of(4) {
-                return ControlFlow::Continue;
+        ticker.start(move || {
+            if crate::asked_to_end() && !told_to_end {
+                told_to_end = true;
+                quit();
             }
-            g.tick();
+            // An agent has it for a moment.
+            let Some(mut g) = st.try_lock() else { return FOLLOW };
+            let page_open = camera_page.is_mapped();
+            let follow = page_open
+                || matches!(g.phase(), Phase::Starting | Phase::Countdown | Phase::Recording | Phase::Paused);
+            if follow {
+                g.learning_combo = zoom_panel.is_learning();
+                // The camera of the video stays away from the recorder's own windows.
+                g.pointer_on_recorder =
+                    app_n.windows().iter().any(|w| w.is_visible() && w.state_flags().contains(gtk4::StateFlags::PRELIGHT));
+                g.tick();
+            }
             let failure = g.poll_capture_failure();
-            let capture_live = g.recording_start.is_some();
+            let phase = g.phase();
             let vp = g.last_viewport;
             let cur = g.last_cursor;
             let target_z = g.zoom_cfg.target_zoom;
-            let manual_locked = g.zoom_engine.manual_locked;
-            let is_combo_only = matches!(g.zoom_cfg.mode, AutoZoomMode::Manual);
+            let locked = g.zoom_engine.manual_locked.then_some(g.zoom_engine.manual_zoom_level);
+            let zoom_mode = g.zoom_cfg.mode;
+            let (zooms, zoom_wanted) = (g.zooms(), g.settings.auto_zoom);
             let is_rec = g.is_recording();
+            let begun = g.has_begun();
             let paused = g.capture_paused.clone();
             let elapsed = g.recording_elapsed_sec();
+            let now_ms = g.now_ms();
             let countdown = g.countdown_left();
-            let user_paused = g.is_paused_by_user();
-            let hide_setting = g.settings.hide_while_recording;
-            let replay_wanted = g.settings.replay_sec > 0;
+            let hide_setting = g.settings.hide_while_recording && !called_back.get();
+            let scene = g.has_scenes().then(|| g.scene());
+            let camera_failure = g.poll_webcam_failure();
+            let replay_wanted = g.settings.replay_sec > 0 && !is_rec;
             let replay_failure = g.poll_replay_failure();
             let replay_buffered = g.replay_active().then(|| g.replay_buffered_sec());
+            let lacks_area = g.lacks_area();
+            let settings_changes = g.settings_changes;
+            let can_pause = matches!(phase, Phase::Recording | Phase::Paused);
+            let can_retake = can_pause && g.records_microphone();
+            odd = !odd;
+            // Half as often as the cursor is read, and only what looks different.
+            let view_moved = page_open && odd && view.borrow_mut().update(&g);
+            let mut resized = false;
 
-            // Check if user is in "Record Combo…" self-registration mode and performed a global gesture/button/key
-            let mut learned_label: Option<String> = None;
-            if learn_flag.load(Ordering::Relaxed) {
-                let candidate = if cur.shake_gesture {
-                    Some(ZoomComboBinding::CursorShake)
-                } else if cur.middle_down {
-                    Some(ZoomComboBinding::MiddleClick)
-                } else if cur.side_down {
-                    Some(ZoomComboBinding::SideButton)
-                } else if cur.double_clicked {
-                    Some(ZoomComboBinding::DoubleClick)
-                } else if (cur.ctrl_down || cur.alt_down || cur.shift_down || cur.super_down)
-                    && (cur.left_down || cur.right_down)
-                {
-                    let mut parts = Vec::new();
-                    if cur.ctrl_down {
-                        parts.push("⌃ Ctrl");
-                    }
-                    if cur.alt_down {
-                        parts.push("⌥ Alt");
-                    }
-                    if cur.shift_down {
-                        parts.push("⇧ Shift");
-                    }
-                    if cur.super_down {
-                        parts.push("⌘ Super");
-                    }
-                    parts.push(if cur.right_down { "Right-Click" } else { "Click" });
-                    Some(ZoomComboBinding::Custom {
-                        ctrl: cur.ctrl_down,
-                        alt: cur.alt_down,
-                        shift: cur.shift_down,
-                        super_key: cur.super_down,
-                        mouse_button: if cur.right_down { 3 } else { 1 },
-                        keycode: 0,
-                        shake: false,
-                        label: parts.join(" + "),
-                    })
-                } else if cur.active_keycode != 0 {
-                    let kc = cur.active_keycode;
-                    let mut parts = Vec::new();
-                    if cur.ctrl_down {
-                        parts.push("⌃ Ctrl".to_string());
-                    }
-                    if cur.alt_down {
-                        parts.push("⌥ Alt".to_string());
-                    }
-                    if cur.shift_down {
-                        parts.push("⇧ Shift".to_string());
-                    }
-                    if cur.super_down {
-                        parts.push("⌘ Super".to_string());
-                    }
-                    parts.push(format!("Key#{kc}"));
-                    Some(ZoomComboBinding::Custom {
-                        ctrl: cur.ctrl_down,
-                        alt: cur.alt_down,
-                        shift: cur.shift_down,
-                        super_key: cur.super_down,
-                        mouse_button: 0,
-                        keycode: kc,
-                        shake: false,
-                        label: parts.join("+"),
-                    })
-                } else {
-                    None
-                };
+            drop(g);
+            zoom_panel.observe(&cur);
 
-                if let Some(binding) = candidate {
-                    let lbl = binding.short_label();
-                    g.zoom_cfg.combo_binding = binding;
-                    learn_flag.store(false, Ordering::Relaxed);
-                    learned_label = Some(lbl);
+            live.observe(&st);
+            if let Some(warning) = live.take_warning() {
+                let note = gio::Notification::new("Your voice");
+                note.set_body(Some(&warning));
+                note.set_priority(gio::NotificationPriority::Urgent);
+                app_n.send_notification(Some("microphone"), &note);
+                f_lbl.set_text(&warning);
+            }
+            if settings_changes != last_changes {
+                last_changes = settings_changes;
+                // An agent changed the settings: show them as they are now.
+                (zoom_panel.show)();
+                if let Some(old) = drawer_stack.child_by_name("record") {
+                    let shown = drawer_stack.visible_child_name().is_some_and(|n| n == "record");
+                    drawer_stack.remove(&old);
+                    drawer_stack.add_named(&crate::studio_panel::build(&st, &f_lbl), Some("record"));
+                    if shown {
+                        drawer_stack.set_visible_child_name("record");
+                    }
                 }
             }
-            drop(g);
+            let helper = live.access.lock().name().map(str::to_string);
+            if helper != last_helper || can_retake != retake_b.get_visible() {
+                retake_b.set_visible(can_retake);
+                ai_b.set_visible(helper.is_some());
+                logo_img.set_visible(helper.is_none());
+                if let Some(name) = &helper {
+                    ai_b.set_tooltip_text(Some(&format!(
+                        "{name} is helping with your recording. Click ({}) to pause and ask it something; what you \
+                         say in a pause is not in the video. Right-click to send it away",
+                        crate::shortcuts::ASK_LABEL
+                    )));
+                }
+                last_helper = helper;
+                resized = true;
+            }
 
             if let Some(reason) = failure {
-                stop_and_save(Some(reason));
-                return ControlFlow::Continue;
+                end_recording(Some(reason));
+                return PROGRESS;
             }
             if let Some(reason) = replay_failure {
-                show_replay(false);
-                f_lbl.set_text(&format!("Instant replay stopped: {reason}"));
+                // It is meant to be always on, and this ends any capture with sound.
+                let again = reason.contains(crate::encoder::SLEPT) && st.lock().start_replay().is_ok();
+                if again {
+                    f_lbl.set_text("● Instant replay began again after the computer slept");
+                } else {
+                    show_replay(false);
+                    status.tell(&format!("Instant replay stopped: {reason}"));
+                }
             }
-            // The Replay button follows the setting while idle.
-            if replay_buffered.is_none() && !is_rec && replay_b.is_visible() != replay_wanted {
+            // A missing camera must not come as a surprise after the take.
+            if let Some(reason) = camera_failure {
+                let note = gio::Notification::new("Your camera is not being recorded");
+                note.set_body(Some(&format!("{reason}. Stop, fix the camera, and record again.")));
+                note.set_priority(gio::NotificationPriority::Urgent);
+                note.add_button("Stop", "app.stop-record");
+                app_n.send_notification(Some("camera-failed"), &note);
+                live.emit(true, None, "camera_failed", serde_json::json!({ "reason": reason }));
+                let text = format!("No camera: {reason}");
+                f_lbl.set_text(&text);
+                s_lbl.set_tooltip_text(Some(&text));
+                camera_lost = Some(reason);
+            }
+            let scene = scene.filter(|_| camera_lost.is_none());
+            if scene != last_scene {
+                scenes.set_visible(scene.is_some());
+                if let Some(i) = scene.and_then(|s| CameraLayout::ALL.iter().position(|&l| l == s)) {
+                    set_active_segment(&scene_btns, i);
+                }
+                resized |= scene.is_some() != last_scene.is_some();
+                last_scene = scene;
+            }
+            // The Replay button follows the setting, but not into a recording.
+            if replay_buffered.is_none() && replay_b.get_visible() != replay_wanted {
                 replay_b.set_visible(replay_wanted);
-                win.set_default_size(1, 1);
+                resized = true;
             }
             if let Some(saved) = clip_slot.lock().take() {
                 clip_b.set_sensitive(true);
-                last_s_str.clear();
-                match saved {
+                // Clips are mostly saved by the shortcut, with a game or a
+                // film over the whole screen.
+                let (title, text) = match saved {
                     Ok(path) => {
                         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                         st.lock().last_saved_file = Some(path.display().to_string());
-                        f_lbl.set_text(&format!("Saved {name}"));
+                        can_edit.set(true);
+                        ("Clip saved", name)
                     }
-                    Err(err) => f_lbl.set_text(&format!("Clip not saved: {err}")),
-                }
+                    Err(err) => ("Clip not saved", err),
+                };
+                let note = gio::Notification::new(title);
+                note.set_body(Some(&text));
+                app_n.send_notification(Some("clip"), &note);
+                f_lbl.set_text(&format!("{title}: {text}"));
             }
-            if let Some(buffered) = replay_buffered {
-                let new_s = match buffered {
+            // Not for longer than it is so.
+            if !lacks_area && s_lbl.text().ends_with(crate::state::NO_AREA) {
+                s_lbl.set_text("HyperGSR");
+                s_lbl.set_tooltip_text(None);
+                resized = true;
+            }
+            let is_busy = busy_flag.load(Ordering::Relaxed);
+            if let Some(buffered) = replay_buffered.filter(|_| !is_busy) {
+                let text = match buffered {
                     _ if !clip_b.is_sensitive() => "Saving clip…".to_string(),
                     Some(sec) => format!("● Replay {:02}:{:02}", (sec as u64) / 60, (sec as u64) % 60),
                     None => "Starting…".to_string(),
                 };
-                if new_s != last_s_str {
-                    s_lbl.set_text(&new_s);
-                    last_s_str = new_s;
-                }
-                wave.queue_draw();
+                set_text(&s_lbl, &text);
+            }
+            // Clips are saved as captured.
+            if z_btn.get_visible() == replay_buffered.is_some() {
+                z_btn.set_visible(replay_buffered.is_none());
+                resized = true;
             }
 
             if paused != last_paused {
                 resume_b.set_visible(paused.is_some());
-                resume_b.set_tooltip_text(Some("Continue recording into the same video"));
+                resume_b.set_tooltip_text(Some(&format!(
+                    "Continue recording into the same video ({})",
+                    crate::shortcuts::PAUSE_LABEL
+                )));
                 match &paused {
                     Some(reason) => {
                         let hint = format!(
-                            "Screen sharing was interrupted ({reason}). Press Resume to continue \
-                             the same video, or Stop to save it."
+                            "The recording was interrupted: {reason}. Press Resume to continue the \
+                             same video, or Stop to save it."
                         );
                         s_lbl.set_tooltip_text(Some(&hint));
                         let note = gio::Notification::new("Recording paused");
@@ -2850,20 +2743,17 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
                         app_n.withdraw_notification("capture-paused");
                     }
                 }
-                win.set_default_size(1, 1);
-                let keep_on_screen = keep_on_screen.clone();
-                glib::timeout_add_local_once(Duration::from_millis(80), move || keep_on_screen());
+                resized = true;
                 last_paused = paused.clone();
             }
 
-            let can_pause = is_rec && capture_live && paused.is_none() && countdown.is_none();
             // Out of the video: hidden while really recording, back for the
             // countdown, pauses (which are cut), and saving.
-            let hide = hide_setting && can_pause && !user_paused;
+            let hide = hide_setting && phase == Phase::Recording || quitting.get() || displaced.get();
             // The way back to a hidden bar: a quiet notification with Stop and
             // Pause, posted when the capture goes live so a banner shows
             // during the countdown, which is cut.
-            let notify = hide_setting && is_rec && capture_live;
+            let notify = hide_setting && (can_pause || phase == Phase::Countdown);
             if notify != notified {
                 notified = notify;
                 if notify {
@@ -2874,7 +2764,7 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
                         crate::shortcuts::PAUSE_LABEL
                     )));
                     note.set_priority(gio::NotificationPriority::Low);
-                    note.add_button("Stop", "app.toggle-record");
+                    note.add_button("Stop", "app.stop-record");
                     note.add_button("Pause", "app.pause-record");
                     app_n.send_notification(Some("recording-hidden"), &note);
                 } else {
@@ -2883,154 +2773,216 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
             }
             if hide != hidden {
                 hidden = hide;
-                if hide {
-                    win.set_visible(false);
-                } else {
-                    win.set_visible(true);
-                    let keep_on_screen = keep_on_screen.clone();
-                    glib::timeout_add_local_once(Duration::from_millis(80), move || keep_on_screen());
+                if let Some(layer) = layer_shell.filter(|_| hide) {
+                    // It comes back in the middle of what somebody is doing.
+                    layer.may_take_keyboard(false);
                 }
+                win.set_visible(!hide);
+                resized = true;
             }
+            let user_paused = phase == Phase::Paused;
             if (can_pause, user_paused) != last_pause_state {
                 pause_b.set_visible(can_pause);
                 sync_pause_button(&pause_b, &pause_icon, user_paused);
                 last_pause_state = (can_pause, user_paused);
-                win.set_default_size(1, 1);
+                resized = true;
             }
 
-            if let Some(lbl) = learned_label {
-                for b in &preset_btns {
-                    b.remove_css_class("seg-btn-active");
-                    b.add_css_class("seg-btn");
-                }
-                set_btn_text(&rec_combo_b, &lbl);
-                rec_combo_b.add_css_class("action-chip");
-                f_lbl.set_text(&format!("✓ Registered Global Gesture: {lbl}"));
-            }
-
-            ui_div = ui_div.wrapping_add(1);
-            // Throttle GTK label/canvas redraws to ~30Hz while keeping telemetry sampling at 60Hz
-            if !ui_div.is_multiple_of(2) {
-                return ControlFlow::Continue;
-            }
-
-            let is_busy = busy_flag.load(Ordering::Relaxed);
-            if is_busy {
-                let permille = progress.load(Ordering::Relaxed);
-                let new_s = if permille == 0 {
-                    "Saving…".to_string()
-                } else {
-                    format!("Rendering {}%", permille / 10)
+            if last_deed != Some((is_rec, begun, is_busy)) {
+                last_deed = Some((is_rec, begun, is_busy));
+                rec_b.set_sensitive(!is_busy);
+                let deed = match () {
+                    _ if is_busy => "You can record again once the last video is saved".to_string(),
+                    _ if begun => format!("Stop and save ({})", crate::shortcuts::DEFAULT_LABEL),
+                    _ if is_rec => format!("Cancel ({})", crate::shortcuts::DEFAULT_LABEL),
+                    _ => format!("Start recording ({})", crate::shortcuts::DEFAULT_LABEL),
                 };
-                if new_s != last_s_str {
-                    s_lbl.set_text(&new_s);
-                    last_s_str = new_s;
-                }
+                explain(&rec_b, if begun { "Stop" } else if is_rec { "Cancel" } else { "Record" }, &deed);
+            }
+            if is_busy {
+                let text = match progress.load(Ordering::Relaxed) {
+                    0 => "Saving…".to_string(),
+                    permille => format!("Rendering {}%", permille / 10),
+                };
+                set_text(&s_lbl, &text);
             }
             // Polled every tick: a save that fails instantly (a cancelled
             // screen share) finishes before busy is ever seen as set.
             let finished = if is_busy { None } else { slot.lock().take() };
             if let Some(finished) = finished {
-                last_s_str.clear();
-                match Some(finished) {
-                    Some(Ok(path)) => {
+                match finished {
+                    Ok(Finished { path, recording, lacks }) => {
+                        let file = path.display().to_string();
+                        let kind = if recording { "recording" } else { "edit" };
+                        let mut told = serde_json::json!({ "file": file, "what": kind });
+                        if let Some(lacks) = &lacks {
+                            told["lacks"] = lacks.as_str().into();
+                        }
+                        live.emit(true, None, "saved", told);
+                        if recording {
+                            st.lock().last_recording = Some(path.clone());
+                        }
                         let name = path
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default();
                         st.lock().last_saved_file = Some(path.display().to_string());
-                        edit_b.set_visible(true);
-                        win.set_default_size(1, 1);
-                        s_lbl.set_text("Saved ✓");
-                        f_lbl.set_text(&format!("Saved {name}"));
+                        can_edit.set(true);
+                        edit_b.set_visible(!is_rec && replay_buffered.is_none());
+                        resized = true;
+                        // "Do not disturb" keeps the notification away.
+                        match camera_lost.take_if(|_| recording) {
+                            Some(reason) => status
+                                .set("Saved, camera failed", &format!("Saved {name}, but the camera failed: {reason}")),
+                            None => match lacks {
+                                Some(lacks) => status.set("Saved, incomplete", &format!("Saved {name}. {lacks}")),
+                                None => status.set("Saved ✓", &format!("Saved {name}")),
+                            },
+                        }
+                        if quitting.get() {
+                            let note = gio::Notification::new("Your video is saved");
+                            note.set_body(Some(&name));
+                            app_n.send_notification(Some("quitting"), &note);
+                        }
                     }
-                    Some(Err(err)) => {
-                        s_lbl.set_text("Not saved");
-                        f_lbl.set_text(&err);
+                    Err(err) => {
+                        live.emit(true, None, "save_failed", serde_json::json!({ "reason": err }));
+                        status.tell(&format!("Not saved: {err}"));
+                        // Nobody may be looking: the bar can be hidden, or on its way out.
+                        app_n.withdraw_notification("quitting");
+                        let note = gio::Notification::new("Your video was not saved");
+                        note.set_body(Some(&err));
+                        note.set_priority(gio::NotificationPriority::Urgent);
+                        app_n.send_notification(Some("not-saved"), &note);
+                        st.lock().last_error = Some(err);
                     }
-                    None => s_lbl.set_text("HyperGSR"),
                 }
-            }
-            let is_zoomed = vp.zoom > 1.06;
-            let new_z = if manual_locked {
-                format!("{:.1}× Locked", vp.zoom.max(1.2))
-            } else if is_zoomed {
-                format!("{:.1}× Zoom", vp.zoom)
-            } else if is_combo_only {
-                format!("{:.1}× Combo", target_z)
-            } else {
-                format!("{:.1}× Auto", target_z)
-            };
-            if new_z != last_z_str {
-                z_lbl.set_text(&new_z);
-                last_z_str = new_z;
-            }
-            if is_zoomed != was_zoomed {
-                if is_zoomed {
-                    z_btn.remove_css_class("lens-pill");
-                    z_btn.add_css_class("lens-pill-zoomed");
-                } else {
-                    z_btn.remove_css_class("lens-pill-zoomed");
-                    z_btn.add_css_class("lens-pill");
-                }
-                was_zoomed = is_zoomed;
             }
 
-            if let (true, Some(left)) = (is_rec, countdown) {
-                let new_s = format!("Recording in {}", left.ceil() as u32);
-                if new_s != last_s_str {
-                    s_lbl.set_text(&new_s);
+            if !is_rec {
+                called_back.set(false);
+            }
+            if !is_rec && !is_busy {
+                camera_lost = None;
+            }
+
+            // The clock and the wave move together, four times a second: for
+            // every change, however small, GTK paints the whole bar anew.
+            let beat = if phase == Phase::Recording { (elapsed * 4.0) as u64 } else { now_ms / 250 };
+            if !hidden && last_beat != Some((phase, beat)) {
+                last_beat = Some((phase, beat));
+                let secs = elapsed as u64;
+                let lost = if camera_lost.is_some() { " · no camera" } else { "" };
+                let clock = format!("{:02}:{:02}{lost}", secs / 60, secs % 60);
+                // A pause swaps the wave and the dot for a word. The bar keeps
+                // its width: the pointer is on Pause, and a second click must
+                // not land on the button next to it.
+                let still = matches!(phase, Phase::Paused | Phase::Interrupted);
+                wave_area.set_visible(!still);
+                let room = can_pause.then_some((still, clock.chars().count()));
+                if room != last_room {
+                    last_room = room;
+                    let wave_room = WAVE_WIDTH + BRAND_GAP;
+                    let going = wave_room + width_of(&s_lbl, &format!("● {clock}"));
+                    let width = going.max(width_of(&s_lbl, &format!("Paused {clock}")));
+                    s_lbl.set_width_request(match room {
+                        Some(_) if still => width,
+                        Some(_) => width - wave_room,
+                        None => -1,
+                    });
+                }
+                let text = match phase {
+                    Phase::Starting => Some("Starting…".to_string()),
+                    Phase::Countdown => countdown.map(|left| format!("Recording in {}", left.ceil() as u32)),
+                    Phase::Recording => Some(format!("● {clock}")),
+                    Phase::Paused | Phase::Interrupted => Some(format!("Paused {clock}")),
+                    Phase::Idle | Phase::Saving => None,
+                };
+                if let Some(text) = text {
+                    set_text(&s_lbl, &text);
+                }
+                if phase == Phase::Countdown {
                     s_lbl.add_css_class("island-countdown");
-                    last_s_str = new_s;
+                } else {
+                    s_lbl.remove_css_class("island-countdown");
                 }
-                wave.queue_draw();
-            } else if is_rec && (paused.is_some() || user_paused) {
-                s_lbl.remove_css_class("island-countdown");
-                let new_s = format!("⏸ Paused {:02}:{:02}", (elapsed as u64) / 60, (elapsed as u64) % 60);
-                if new_s != last_s_str {
-                    s_lbl.set_text(&new_s);
-                    last_s_str = new_s;
+
+                let zoomed = zooms && (locked.is_some() || follow && vp.zoom > 1.06);
+                let text = match (locked, zoom_mode) {
+                    _ if !zooms => "Zoom off".to_string(),
+                    (Some(level), _) => format!("{level:.1}× Locked"),
+                    _ if zoomed => format!("{:.1}× Zoom", vp.zoom),
+                    (_, AutoZoomMode::Manual) => format!("{target_z:.1}× By hand"),
+                    (_, AutoZoomMode::ClickToZoom) => format!("{target_z:.1}× On click"),
+                    _ => format!("{target_z:.1}× Auto"),
+                };
+                set_text(&z_lbl, &text);
+                if last_zooms != Some((zooms, zoom_wanted)) {
+                    last_zooms = Some((zooms, zoom_wanted));
+                    z_btn.set_sensitive(zooms);
+                    z_btn.set_tooltip_text(Some(match (zooms, zoom_wanted) {
+                        (true, _) => {
+                            "Zooms in and stays there until you click again. Scroll to go closer or wider; \
+                             right-click to see the whole screen"
+                        }
+                        (_, false) => "The video keeps the whole picture. To have it zoom in, open Studio, then Zoom",
+                        _ => "This window is recorded without zoom: where the cursor is in it is not known",
+                    }));
                 }
-            } else if is_rec && !capture_live {
-                if last_s_str != "Starting…" {
-                    s_lbl.set_text("Starting…");
-                    last_s_str = "Starting…".to_string();
+                if zoomed != was_zoomed {
+                    was_zoomed = zoomed;
+                    let (old, new) = if zoomed { ("lens-pill", "lens-pill-zoomed") } else { ("lens-pill-zoomed", "lens-pill") };
+                    z_btn.remove_css_class(old);
+                    z_btn.add_css_class(new);
                 }
-                wave.queue_draw();
-            } else if is_rec {
-                s_lbl.remove_css_class("island-countdown");
-                let mins = (elapsed as u64) / 60;
-                let secs = (elapsed as u64) % 60;
-                let tenths = ((elapsed * 10.0) as u64) % 10;
-                let new_s = format!("● {mins:02}:{secs:02}.{tenths}");
-                if new_s != last_s_str {
-                    s_lbl.set_text(&new_s);
-                    last_s_str = new_s;
+                if locked.is_some() != was_locked {
+                    was_locked = locked.is_some();
+                    set_btn_text(&lock_b, if was_locked { "Unlock zoom" } else { "Lock zoom" });
                 }
-                wave.queue_draw();
-            } else if is_zoomed {
-                wave.queue_draw();
+
+                let heard = matches!(phase, Phase::Starting | Phase::Countdown | Phase::Recording)
+                    .then(|| live.voice())
+                    .flatten();
+                let [_, a, b, c] = wave.get().loud;
+                let now = Wave {
+                    tone: match () {
+                        _ if is_rec || replay_buffered.is_some() => WaveTone::Live,
+                        _ if zoomed => WaveTone::Zoomed,
+                        _ => WaveTone::Idle,
+                    },
+                    loud: [a, b, c, heard.map_or(0, |v| (v.loud * Wave::LOUDEST).round() as u8)],
+                };
+                if wave.replace(now) != now {
+                    wave_area.queue_draw();
+                }
             }
-
-            if drw.is_visible() {
-                let px = (cur.smooth_x * 1920.0) as i32;
-                let py = (cur.smooth_y * 1080.0) as i32;
-                let new_c = format!("DRM #92 · ({px}, {py}) · {:.2}×", vp.zoom);
-                if new_c != last_c_str {
-                    c_lbl.set_text(&new_c);
-                    last_c_str = new_c;
-                }
-
-                let mut h_buf = z_hist.borrow_mut();
-                if h_buf.len() >= 72 {
-                    h_buf.pop_front();
-                }
-                h_buf.push_back(vp.zoom);
-                drop(h_buf);
+            if view_moved {
+                set_text(&zoom_lbl, &format!("{:.2}×", vp.zoom));
                 r_area.queue_draw();
             }
+            if resized {
+                refit();
+            }
+            if quitting.get() && !is_rec && !is_busy && !at_work.any() {
+                win.close();
+            } else if start_next.get() && !letting_go.load(Ordering::Relaxed) {
+                start_next.set(false);
+                press_record();
+            }
 
-            ControlFlow::Continue
+            if follow || zoom_panel.is_learning() {
+                FOLLOW
+            } else if is_busy
+                || is_rec
+                || quitting.get()
+                || start_next.get()
+                || replay_buffered.is_some()
+                || crate::prompter::is_open()
+            {
+                PROGRESS
+            } else {
+                REST
+            }
         });
     }
 
@@ -3041,12 +2993,7 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
     }
     if std::env::var("HYPERGSR_OPEN_STUDIO").as_deref() == Ok("1") {
         drawer_box.set_visible(true);
-        set_btn_text(&expand_btn, "Studio ▴");
-        expand_btn.remove_css_class("studio-pill");
-        expand_btn.add_css_class("studio-pill-open");
-    }
-    if std::env::var("HYPERGSR_LIGHT_THEME").as_deref() == Ok("1") {
-        gtk4::prelude::ButtonExt::emit_clicked(&theme_btn);
+        mark_open(&expand_btn, true);
     }
 
     if let Ok(shot_path) = std::env::var("HYPERGSR_SCREENSHOT_PATH") {
@@ -3058,16 +3005,58 @@ fn build_dynamic_island(app: &Application, state: SharedStudioState) {
             .unwrap_or(650);
         glib::timeout_add_local_once(Duration::from_millis(delay), move || {
             save_widget_png(&shell_shot, &win_shot, &shot_path);
-            win_shot.close();
+            close_btn.emit_clicked();
         });
     }
 
     window.present();
+    // The first key press is for Record, not for whatever comes first; and no
+    // ring around it before somebody uses the keyboard.
+    GtkWindowExt::set_focus(&window, Some(&rec_btn));
+    window.set_focus_visible(false);
+    crate::prompter::load_script(&state.lock().live);
+    crate::agent::serve(&state);
+    crate::state::recover(&state);
 
     if std::env::var("HYPERGSR_SELECT_AREA").as_deref() == Ok("1") {
         let app = app.clone();
         glib::timeout_add_local_once(Duration::from_millis(400), move || {
             crate::region_select::select_region(&app, |region| println!("[HyperGSR] area: {region:?}"));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_messages_fit_the_bar() {
+        assert_eq!(shortened("Not saved: disk full", 44), "Not saved: disk full");
+        let long = shortened("Not started: cannot save to /média/Aufnahmen (no such directory)", 30);
+        assert_eq!(long, "Not started: cannot save to /…");
+        assert_eq!(long.chars().count(), 30);
+        assert_eq!(shortened("Größe und Länge", 6), "Größe…");
+    }
+
+    #[test]
+    fn a_touchpad_turns_in_whole_steps() {
+        let rest = Cell::new(0.0);
+        let steps: Vec<u32> = [0.25, 0.25, 0.25, 0.25, 1.0, 2.5, -0.5, -0.5].map(|dy| whole_steps(&rest, dy)).to_vec();
+        assert_eq!(steps, [0, 0, 0, 1, 1, 2, 0, 1]);
+    }
+
+    #[test]
+    fn quitting_waits_for_every_thread() {
+        let at_work = AtWork::default();
+        assert!(!at_work.any());
+        let (save, clip) = (at_work.begin(), at_work.begin());
+        drop(save);
+        assert!(at_work.any());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _clip = clip;
+            std::panic::resume_unwind(Box::new(()));
+        }));
+        assert!(!at_work.any(), "a thread that fails counts as done");
     }
 }

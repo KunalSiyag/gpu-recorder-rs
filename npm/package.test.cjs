@@ -5,10 +5,10 @@ const {
   chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
 } = require('node:fs');
 const { tmpdir } = require('node:os');
-const { join } = require('node:path');
+const { basename, join } = require('node:path');
 const { spawnSync } = require('node:child_process');
 const test = require('node:test');
-const { checkPackage, icons } = require('./check-package.cjs');
+const { checkPackage, icons, licenses } = require('./check-package.cjs');
 const manifest = require('../package.json');
 
 function fixture(t) {
@@ -27,6 +27,8 @@ function fixture(t) {
     writeFileSync(join(directory, name), elf, { mode: 0o755 });
   }
   for (const name of icons) writeFileSync(join(directory, 'assets', name), '<svg/>');
+  mkdirSync(join(directory, 'licenses'));
+  for (const name of licenses) writeFileSync(join(directory, 'licenses', basename(name)), 'terms');
   writeFileSync(join(directory, 'build.json'), JSON.stringify({
     version: manifest.version, target: 'x86_64-unknown-linux-gnu', glibc: '2.39',
   }));
@@ -72,6 +74,12 @@ test('rejects non-executable binaries', (t) => {
   assert.throws(() => checkPackage(root), /EACCES/);
 });
 
+test('rejects a bundle without the licenses of its font and networks', (t) => {
+  const root = fixture(t);
+  rmSync(join(root, 'native', 'linux-x64', 'licenses', basename(licenses[0])));
+  assert.throws(() => checkPackage(root), /ENOENT/);
+});
+
 test('rejects missing icons and stale build metadata', (t) => {
   const root = fixture(t);
   const directory = join(root, 'native', 'linux-x64');
@@ -105,5 +113,6 @@ test('tarball includes only the launcher, runtime bundle, and public metadata', 
     'native/linux-x64/hypergsr-pw-capture',
     'native/linux-x64/build.json',
     ...icons.map((name) => `native/linux-x64/assets/${name}`),
+    ...licenses.map((name) => `native/linux-x64/licenses/${basename(name)}`),
   ].sort());
 });

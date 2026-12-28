@@ -18,8 +18,9 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --share=ipc
-  # Hardware cursor plane (libdrm), VAAPI, and NVENC.
-  - --device=dri
+  # The webcam, for which Flatpak has no permission of its own, and the graphics
+  # card: hardware cursor plane (libdrm), VAAPI, and NVENC.
+  - --device=all
   # Web Studio listens on 127.0.0.1:7878.
   - --share=network
   - --filesystem=xdg-videos
@@ -94,6 +95,9 @@ modules:
       - --disable-ffprobe
       - --enable-pic
       - --enable-libx264
+      # For WebM.
+      - --enable-libvpx
+      - --enable-libopus
       - --enable-ffnvcodec
       - --enable-nvenc
       - --enable-vaapi
@@ -125,7 +129,7 @@ modules:
       - install -Dm644 assets/hypergsr-logo.svg /app/share/icons/hicolor/scalable/apps/${FLATPAK_ID}.svg
       - install -Dm644 -t /app/share/applications assets/${FLATPAK_ID}.desktop
       - install -Dm644 -t /app/share/metainfo assets/${FLATPAK_ID}.metainfo.xml
-      - install -Dm644 LICENSE /app/share/licenses/${FLATPAK_ID}/LICENSE
+      - install -Dm644 -t /app/share/licenses/${FLATPAK_ID} LICENSE assets/fonts/Inter-LICENSE.txt assets/models/LICENSE-*
     sources:
       - type: dir
         path: ../..

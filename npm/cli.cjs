@@ -13,15 +13,26 @@ const help = `HyperGSR ${version} — native Linux screen recorder
 
 Usage: hypergsr [options]
 
-  (no options)               Open the GTK4 Dynamic Island
-  --web                     Serve Web Studio at http://127.0.0.1:7878
-  --report                  Print GPU and encoder information as JSON
-  --record-seconds <secs>    Record the desktop for a fixed duration
+  (no options)               Open the recorder
+  --edit <video>             Open a video in the editor
+  --toggle-recording         Start or stop recording (for a keyboard shortcut)
+  --pause-recording          Pause or continue the recording
+  --toggle-camera            Fill the video with the camera, or go back
+  --scene <layout>           bubble, card, split, camera, or screen
+  --retake                   Say the last line again; the earlier try is cut
+  --ask-ai                   Pause and ask the AI agent that is helping
+  --recover                  Save recordings that were interrupted by a crash
+  --mcp                      Serve the recorder to AI agents (Model Context Protocol)
+  --agent <tool> [json]      The same tools from a shell; "--agent help" lists them
+  --record-seconds <secs>    Record for so long without the recorder's window
+  --replay <keep> <run>      Buffer for <run> seconds, then save the last <keep>
+  --web                      Serve Web Studio at http://127.0.0.1:7878
+  --report                   Print GPU and encoder information as JSON
   --export-demo [output.mp4] Render an auto-zoom showcase
-  --help, -h                Show this help
-  --version, -v             Print the package version
-  --install-desktop         Add HyperGSR to your app menu (current user only)
-  --uninstall-desktop       Remove the app menu entry and icon
+  --help, -h                 Show this help
+  --version, -v              Print the package version
+  --install-desktop          Add HyperGSR to your app menu (current user only)
+  --uninstall-desktop        Remove the app menu entry and icon
 
 Requires Linux x86-64 with glibc, GTK >= 4.10, gtk4-layer-shell,
 libdrm, X11 libraries, PipeWire, libportal, FFmpeg, and a desktop portal.

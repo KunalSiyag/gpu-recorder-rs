@@ -23,7 +23,7 @@ Because the package is installed in `--user` Flatpak storage (`~/.local/share/fl
 Portal call failed: Failed to start command: Failed to execute child process “/var/lib/flatpak/app/com.dec05eba.gpu_screen_recorder/current/active/files/bin/gsr-wayland-bridge” (No such file or directory)
 gsr error: WaylandHostBridge: gsr-wayland-bridge did not return a wayland fd
 ```
-**Resolution in `HyperGSR`**: `bin/flatpak-spawn` intercepts `flatpak-spawn --host` calls from inside the sandbox and rewrites `/var/lib/flatpak/...` to `$HOME/.local/share/flatpak/...` before invoking `/usr/bin/flatpak-spawn`.
+**Resolution in `HyperGSR`**: it no longer uses `gpu-screen-recorder`; its own helper talks to the portal.
 
 ---
 
@@ -91,13 +91,13 @@ FragColor.xy = (RGBtoYUV * vec4(pixel.rgb, 1.0)).yz;
 ## 3. How `gpu-recorder-rs` (HyperGSR Dynamic Island) Upgrades This Architecture
 
 1. **Real-Time DRM Hardware Cursor Plane Polling (`DrmCursorReader` in `src/cursor.rs`)**:
-   - Opens `/dev/dri/card1` via `libdrm.so.2` (`drmSetClientCap` for `DRM_CLIENT_CAP_UNIVERSAL_PLANES=2` and `DRM_CLIENT_CAP_ATOMIC=3`) without root privileges.
-   - Locates Hardware Cursor Plane `#92` (`type == DRM_PLANE_TYPE_CURSOR`) and reads `CRTC_X`, `CRTC_Y`, and `FB_ID` at 60 Hz across all native Wayland and X11 windows.
+   - Opens the graphics cards under `/dev/dri` via `libdrm.so.2` (`drmSetClientCap` for `DRM_CLIENT_CAP_UNIVERSAL_PLANES=2` and `DRM_CLIENT_CAP_ATOMIC=3`) without root privileges.
+   - Locates their hardware cursor planes (`type == DRM_PLANE_TYPE_CURSOR`; `#92` on the laptop it was written on) and reads `CRTC_X`, `CRTC_Y`, and `FB_ID` at 60 Hz across all native Wayland and X11 windows.
    - Applies a **Critically Damped 2D Spring Filter** (`smooth_x`, `smooth_y`) in a lock-free O(1) ring buffer.
 2. **Spring-Damper Auto-Zoom Camera Engine (`src/zoom_engine.rs`)**:
    - Implements a physically simulated virtual camera `(cam_x, cam_y, zoom)` governed by $\ddot{x} = -k(x - x_{\text{target}}) - 2\sqrt{k}\dot{x}$.
-   - Supports **Smart Follow** (auto-zooms on cursor dwell/interaction and pulls out to `1.0×` on fast travel), **Click Lock**, and **Cinema Tour** with automatic viewport edge-clamping.
+   - Zooms on a click or where the cursor settles and pulls out to `1.0×` on fast travel, on clicks only, or only on your own key or button, with the viewport kept inside the picture. The camera of the saved video is planned from the whole recording (`src/zoom_plan.rs`), so it is there when a click lands.
 3. **Native Wayland Layer-Shell Dynamic Island (`src/gui.rs`)**:
    - Docks at the top center notch via `zwlr_layer_shell_v1` (`libgtk4-layer-shell.so.0`) with 32-bit RGBA alpha-transparent rounded corners, Bento studio cards, a live 16:9 Cairo cursor-camera viewfinder, and instant **Obsidian Dark** / **Pearl Light** theme switching.
-4. **Zero-Copy Capture + Hardware NVENC Auto-Zoom Pass (`src/encoder.rs`)**:
-   - Captures `1920x1080 @ 60 FPS` desktop video via PipeWire DMA-BUF + `h264_vaapi` while logging 60 Hz zoom telemetry, then runs a hardware `h264_nvenc` pass on stop to bake the smooth spring-zoom trajectory into the final MP4.
+4. **Capture in Step with the Clock + One Render Pass (`src/encoder.rs`, `src/studio_render.rs`)**:
+   - A helper of its own takes the desktop from PipeWire, converts it to NV12, and hands FFmpeg every frame with its time; `h264_nvenc`, `h264_vaapi`, or x264 encodes it while the cursor is logged 60 times a second. On stop, frames are drawn in parallel with zoom, background, and camera, and encoded into the final MP4.

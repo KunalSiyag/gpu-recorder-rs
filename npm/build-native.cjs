@@ -3,10 +3,10 @@
 const {
   chmodSync, copyFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync,
 } = require('node:fs');
-const { join } = require('node:path');
+const { basename, join } = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { version } = require('../package.json');
-const { checkPackage, icons } = require('./check-package.cjs');
+const { checkPackage, icons, licenses } = require('./check-package.cjs');
 
 const root = join(__dirname, '..');
 const target = 'x86_64-unknown-linux-gnu';
@@ -49,6 +49,10 @@ try {
   mkdirSync(join(staging, 'assets'));
   for (const name of icons) {
     copyFileSync(join(root, 'assets', name), join(staging, 'assets', name));
+  }
+  mkdirSync(join(staging, 'licenses'));
+  for (const name of licenses) {
+    copyFileSync(join(root, 'assets', name), join(staging, 'licenses', basename(name)));
   }
   writeFileSync(join(staging, 'build.json'), `${JSON.stringify({ version, target, glibc }, null, 2)}\n`);
   const destination = join(root, 'native', 'linux-x64');

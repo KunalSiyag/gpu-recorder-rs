@@ -1,17 +1,28 @@
 name: Flatpak
 
 on:
+  # Path filters are not applied to tags, so every release is still built.
   push:
     branches: [ "main" ]
     tags: [ "v*" ]
+    paths-ignore: [ "docs/**", "**.md" ]
   pull_request:
     branches: [ "main" ]
+    paths-ignore: [ "docs/**", "**.md" ]
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   bundle:
     name: Build Flatpak bundle
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-50
       options: --privileged

@@ -2,9 +2,10 @@
 //
 // The helper owns the portal session and the PipeWire stream, and feeds raw
 // frames to an FFmpeg child whose output arguments come from the recorder.
-// Frames are stamped with the wall clock as FFmpeg reads them, so the output
+// Every frame carries the wall-clock time it was on the screen, so the output
 // always lasts as long as the recording did, even when the compositor only
-// sends frames on damage or the encoder briefly falls behind.
+// sends frames on damage or the encoder briefly falls behind, and lines up
+// with the sound, which FFmpeg stamps with the same clock.
 //
 // Usage:
 //   hypergsr-pw-capture --protocol
@@ -16,14 +17,14 @@
 // to the --cursor-track file instead, one line per change:
 //   HGSR-CURSOR 1                       header
 //   S <id> <w> <h> <hot_x> <hot_y> <hex RGBA, straight alpha>   a new image
-//   P <ns> <x> <y> <id>                 hotspot at stream pixel (x, y) from
-//                                       CLOCK_MONOTONIC <ns>; id 0 is hidden
+//   P <ns> <x> <y> <id>                 hotspot at pixel (x, y) of the video
+//                                       from CLOCK_MONOTONIC <ns>; id 0 is hidden
 //   T <ns> <w> <h>                      CLOCK_MONOTONIC time of video time zero,
 //                                       and the stream size
 //
 // stdout carries one line per event:
-//   READY <width> <height> <ns>  the first frame went to FFmpeg (video time
-//                            zero) at CLOCK_MONOTONIC <ns>
+//   READY <width> <height> <ns>  the first frame went to FFmpeg; video time
+//                            zero is at CLOCK_MONOTONIC <ns>
 //   STALLED <sec>            no new image (or metadata cursor move) for a while;
 //                            <sec> is the video time of the last one (a still
 //                            screen also stalls)
@@ -46,11 +47,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 
 #include <gio/gio.h>
 #include <glib-unix.h>
@@ -114,14 +119,21 @@ enum {
 // A stream that stays paused this long after it was streaming has lost its
 // source; renegotiation pauses it only briefly.
 #define PAUSED_LOST_NS 2000000000ULL
+// A wall clock that moves this far against the monotonic one was set, or the
+// computer slept. FFmpeg stamps the sound with it, so the two parts would no
+// longer fit together.
+#define CLOCK_MOVED_NS 100000000LL
 // Largest cursor image kept from the stream's cursor metadata.
 #define CURSOR_MAX 256
+// Rows of a turned picture that are set upright at a time; they fit in the cache.
+#define UPRIGHT_ROWS 32
 #define CURSOR_META_SIZE(w, h)                                                     \
     (sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) + (w) * (h) * 4)
 
 static volatile sig_atomic_t g_stop_requested = 0;
 static volatile sig_atomic_t g_stream_lost = 0;
 static char g_lost_reason[256];
+static uint64_t g_lost_ns;  // up to when all was well
 static int g_stop_pipe[2] = {-1, -1};
 
 static void handle_stop_signal(int sig) {
@@ -136,12 +148,26 @@ static void handle_stop_signal(int sig) {
 
 // The source of a running stream went away (the compositor's portal crashed
 // or ended the share). The writer finalizes the file and reports LOST.
-static void stream_lost(const char *reason) {
+static void stream_lost(const char *reason, uint64_t at_ns) {
     if (!g_stream_lost) {
         snprintf(g_lost_reason, sizeof(g_lost_reason), "%s", reason);
+        g_lost_ns = at_ns;
         __atomic_store_n(&g_stream_lost, 1, __ATOMIC_RELEASE);
     }
     handle_stop_signal(0);
+}
+
+// A picture taken out of the stream, as NV12: h rows of w bytes of brightness,
+// then h / 2 rows of w bytes of color, nothing between. Both sizes are even.
+typedef struct {
+    uint8_t *data;
+    size_t size;
+    uint32_t w, h;
+    uint64_t at_ns;  // CLOCK_MONOTONIC time it was on the screen
+} Picture;
+
+static size_t nv12_size(uint32_t w, uint32_t h) {
+    return (size_t)w * h * 3 / 2;
 }
 
 typedef struct {
@@ -168,19 +194,22 @@ typedef struct {
     struct pw_registry *pw_registry;
     struct spa_hook registry_listener;
     struct spa_video_info format;
+    bool cosmic;        // the desktop is COSMIC
+    uint32_t turned;    // how the pictures lie, see `upright_rows`
+    uint32_t *upright;  // scratch for `UPRIGHT_ROWS` rows, where they do not lie upright
+    uint32_t upright_cols;
     // Set by the PipeWire thread, read by the writer thread.
     bool ever_streamed;
     uint64_t paused_since_ns;
 
+    // Pictures change hands by swapping: the PipeWire thread fills `incoming`
+    // and trades it for `latest`, which the writer trades for the one it shows.
+    Picture incoming;
     pthread_mutex_t frame_lock;
-    uint8_t *latest_frame;
-    size_t latest_frame_size;
-    uint32_t frame_w;
-    uint32_t frame_h;
-    const char *pix_fmt;
     pthread_cond_t frame_ready;
-    bool has_first_frame;
-    uint64_t frame_serial;
+    Picture latest;
+    bool has_new_picture;
+    uint64_t pictures;  // how many arrived
 
     // Cursor track (metadata mode). Written by the PipeWire thread; the
     // writer thread adds the time-zero line and closes it.
@@ -195,6 +224,7 @@ typedef struct {
     bool bitmap_hidden;
     int32_t last_x, last_y;
     uint32_t last_id;
+    uint32_t frame_w, frame_h;  // the recorded size, from time zero on
     // Counts cursor updates; with a metadata cursor they show the stream
     // is alive while the image is still.
     uint64_t cursor_updates;
@@ -243,15 +273,14 @@ static void sleep_ns(uint64_t ns) {
 
 // FFmpeg may stall (a hung GPU encoder); give up after this long without progress.
 #define WRITE_STALL_NS 10000000000ULL
-// Once a stop is requested, a stalled frame write gets this long to finish.
+// Once a stop is requested, a stalled write gets this long to finish.
 #define STOP_GRACE_NS 3000000000ULL
 
 static bool stop_signalled(struct pollfd *fds, int nfds);
 
-// Writes a frame to FFmpeg's non-blocking pipe without ever blocking past a
-// stop request or a stalled encoder. Sets errno to ETIMEDOUT on a stall.
-static bool write_frame(int fd, const uint8_t *buf, size_t len, struct pollfd *stop_fds,
-                        int nstop) {
+// Writes to FFmpeg's non-blocking pipe without ever blocking past a stop
+// request or a stalled encoder. Sets errno to ETIMEDOUT on a stall.
+static bool write_all(int fd, const uint8_t *buf, size_t len, struct pollfd *stop_fds, int nstop) {
     uint64_t last_progress = monotonic_ns();
     uint64_t stop_at = 0;
     while (len > 0) {
@@ -301,43 +330,405 @@ static char *load_token(const char *path) {
 }
 
 // ---------------------------------------------------------------------------
+// Pixels
+// ---------------------------------------------------------------------------
+
+// Every encoder works on NV12, so the pictures are converted as they are taken
+// out of the stream. That costs no more than copying them, and everything after
+// it moves 1.5 bytes per pixel instead of 4.
+//
+// The weights are those of BT.601 in video range, which the recorder writes
+// into the file, times 1 << 15. `outer` weighs the first and the third color of
+// a pixel, which are blue and red or the other way round.
+typedef struct {
+    int16_t outer[2];
+    int16_t green;
+} Weights;
+
+typedef struct {
+    int skip;  // bits before the first color
+    Weights y, u, v;
+} PixelLayout;
+
+#define NV12_LUMA(sum) (((sum) + (16 << 15) + (1 << 14)) >> 15)
+// Color is the sum of four pixels, so its shift is two more.
+#define NV12_COLOR(sum) (((sum) + (128 << 17) + (1 << 16)) >> 17)
+
+static PixelLayout pixel_layout(uint32_t fmt) {
+    PixelLayout l = {0, {{3208, 8414}, 16519}, {{14392, -4857}, -9535}, {{-2340, 14392}, -12052}};
+    bool first = fmt == SPA_VIDEO_FORMAT_xRGB || fmt == SPA_VIDEO_FORMAT_ARGB ||
+                 fmt == SPA_VIDEO_FORMAT_xBGR || fmt == SPA_VIDEO_FORMAT_ABGR;
+    bool red_first = fmt == SPA_VIDEO_FORMAT_RGBx || fmt == SPA_VIDEO_FORMAT_RGBA ||
+                     fmt == SPA_VIDEO_FORMAT_xRGB || fmt == SPA_VIDEO_FORMAT_ARGB;
+    if (first) l.skip = 8;
+    if (red_first) {
+        Weights *w[] = {&l.y, &l.u, &l.v};
+        for (int i = 0; i < 3; i++) {
+            int16_t blue = w[i]->outer[0];
+            w[i]->outer[0] = w[i]->outer[1];
+            w[i]->outer[1] = blue;
+        }
+    }
+    return l;
+}
+
+static int32_t weigh(const Weights *w, uint32_t outer, uint32_t green) {
+    return (int32_t)(outer & 0xFFFF) * w->outer[0] + (int32_t)(outer >> 16) * w->outer[1] +
+           (int32_t)green * w->green;
+}
+
+#ifdef __SSE2__
+static inline __m128i weigh4(const Weights *w, __m128i outer, __m128i green, int32_t add, int shift) {
+    __m128i outer_w = _mm_unpacklo_epi16(_mm_set1_epi16(w->outer[0]), _mm_set1_epi16(w->outer[1]));
+    __m128i sum = _mm_add_epi32(_mm_madd_epi16(outer, outer_w),
+                                _mm_madd_epi16(green, _mm_set1_epi16(w->green)));
+    return _mm_sra_epi32(_mm_add_epi32(sum, _mm_set1_epi32(add)), _mm_cvtsi32_si128(shift));
+}
+
+static inline __m128i add_pairs(__m128i a, __m128i b) {
+    __m128 fa = _mm_castsi128_ps(a), fb = _mm_castsi128_ps(b);
+    return _mm_add_epi16(_mm_castps_si128(_mm_shuffle_ps(fa, fb, 0x88)),
+                         _mm_castps_si128(_mm_shuffle_ps(fa, fb, 0xDD)));
+}
+#endif
+
+// Converts two rows; `w` is even.
+static void nv12_rows(const PixelLayout *l, const uint8_t *const src[2], uint8_t *const y[2],
+                      uint8_t *uv, uint32_t w) {
+    uint32_t x = 0;
+#ifdef __SSE2__
+    const __m128i skip = _mm_cvtsi32_si128(l->skip);
+    for (; x + 16 <= w; x += 16) {
+        __m128i outer[4], green[4];
+        for (int row = 0; row < 2; row++) {
+            __m128i luma[4];
+            for (int i = 0; i < 4; i++) {
+                __m128i px = _mm_loadu_si128((const __m128i *)(src[row] + (x + 4u * i) * 4));
+                px = _mm_srl_epi32(px, skip);
+                __m128i o = _mm_and_si128(px, _mm_set1_epi32(0x00FF00FF));
+                __m128i g = _mm_and_si128(_mm_srli_epi32(px, 8), _mm_set1_epi32(0xFF));
+                luma[i] = weigh4(&l->y, o, g, (16 << 15) + (1 << 14), 15);
+                outer[i] = row ? _mm_add_epi16(outer[i], o) : o;
+                green[i] = row ? _mm_add_epi16(green[i], g) : g;
+            }
+            _mm_storeu_si128((__m128i *)(y[row] + x),
+                             _mm_packus_epi16(_mm_packs_epi32(luma[0], luma[1]),
+                                              _mm_packs_epi32(luma[2], luma[3])));
+        }
+        __m128i o0 = add_pairs(outer[0], outer[1]), o1 = add_pairs(outer[2], outer[3]);
+        __m128i g0 = add_pairs(green[0], green[1]), g1 = add_pairs(green[2], green[3]);
+        const int32_t add = (128 << 17) + (1 << 16);
+        __m128i u = _mm_packs_epi32(weigh4(&l->u, o0, g0, add, 17), weigh4(&l->u, o1, g1, add, 17));
+        __m128i v = _mm_packs_epi32(weigh4(&l->v, o0, g0, add, 17), weigh4(&l->v, o1, g1, add, 17));
+        _mm_storeu_si128((__m128i *)(uv + x), _mm_packus_epi16(_mm_unpacklo_epi16(u, v),
+                                                               _mm_unpackhi_epi16(u, v)));
+    }
+#endif
+    for (; x < w; x += 2) {
+        uint32_t outer = 0, green = 0;
+        for (uint32_t i = 0; i < 4; i++) {
+            const uint8_t *p = src[i / 2] + (x + i % 2) * 4 + l->skip / 8;
+            uint32_t o = p[0] | (uint32_t)p[2] << 16;
+            y[i / 2][x + i % 2] = (uint8_t)NV12_LUMA(weigh(&l->y, o, p[1]));
+            outer += o;
+            green += p[1];
+        }
+        uv[x] = (uint8_t)NV12_COLOR(weigh(&l->u, outer, green));
+        uv[x + 1] = (uint8_t)NV12_COLOR(weigh(&l->v, outer, green));
+    }
+}
+
+// Converts `rows` rows of four-byte pixels, which are those from row `top` on of
+// a picture of `w` x `h`; all of these are even.
+static void to_nv12(uint32_t fmt, const uint8_t *src, size_t stride, uint8_t *out, uint32_t w,
+                    uint32_t h, uint32_t top, uint32_t rows) {
+    const PixelLayout layout = pixel_layout(fmt);
+    uint8_t *color = out + (size_t)w * h;
+    for (uint32_t row = top; row < top + rows; row += 2, src += 2 * stride) {
+        const uint8_t *const in[2] = {src, src + stride};
+        uint8_t *const y[2] = {out + (size_t)row * w, out + (size_t)(row + 1) * w};
+        nv12_rows(&layout, in, y, color + (size_t)(row / 2) * w, w);
+    }
+}
+
+// A desktop may hand out a picture as it lies in the memory of a turned monitor.
+// `turned` is a value of spa_meta_videotransform_value: it was mirrored left to
+// right if 4 is in it, then turned counterclockwise by as many quarters as its
+// lower two bits say. This undoes both for `rows` rows from row `top` on, of
+// which it writes `cols` pixels each. Upright, the picture is `uw` x `uh` large.
+static void upright_rows(const uint8_t *src, size_t stride, uint32_t uw, uint32_t uh, uint32_t turned,
+                         uint32_t top, uint32_t rows, uint32_t cols, uint32_t *out) {
+    // The upright pixel at x, y is at `src` + x * `dx` + y * `dy`.
+    const ptrdiff_t row = (ptrdiff_t)stride, right = (ptrdiff_t)uw - 1, bottom = (ptrdiff_t)uh - 1;
+    ptrdiff_t dx = 4, dy = row;
+    switch (turned & 3) {
+    case 1: src += right * row; dx = -row; dy = 4; break;
+    case 2: src += bottom * row + right * 4; dx = -4; dy = -row; break;
+    case 3: src += bottom * 4; dx = row; dy = -4; break;
+    }
+    if (turned & 4) {
+        src += right * dx;
+        dx = -dx;
+    }
+    src += (ptrdiff_t)top * dy;
+    // Along the rows in memory, which are the columns of a picture that lies on its side.
+    if (turned & 1) {
+        for (uint32_t x = 0; x < cols; x++, src += dx) {
+            const uint8_t *p = src;
+            for (uint32_t y = 0; y < rows; y++, p += dy) memcpy(&out[(size_t)y * cols + x], p, 4);
+        }
+    } else {
+        for (uint32_t y = 0; y < rows; y++, src += dy) {
+            const uint8_t *p = src;
+            for (uint32_t x = 0; x < cols; x++, p += dx) memcpy(out++, p, 4);
+        }
+    }
+}
+
+// The pointer's position in a turned picture that is upright `w` x `h` large.
+// Desktops send it upright. Only COSMIC turns it too, and does so clockwise.
+static void upright_pointer(int32_t *x, int32_t *y, int32_t w, int32_t h, uint32_t turned) {
+    const int32_t px = *x, py = *y;
+    switch (turned) {
+    case 1: *x = py; *y = h - px; break;
+    case 2: *x = w - px; *y = h - py; break;
+    case 3: *x = w - py; *y = px; break;
+    case 4: *x = w - px; break;
+    case 5: *x = py; *y = px; break;
+    case 6: *y = h - py; break;
+    case 7: *x = w - py; *y = h - px; break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The recording's timeline
+// ---------------------------------------------------------------------------
+
+// The video has a constant frame rate: one slot per frame, slot 0 at video
+// time zero. FFmpeg repeats a picture until the next slot that has one.
+typedef struct {
+    int fps;
+    uint64_t zero_ns;     // CLOCK_MONOTONIC time of slot 0
+    uint64_t zero_frame;  // the same moment in frames since 1970
+    int64_t offset_ns;    // from CLOCK_MONOTONIC to the wall clock
+    int64_t last;         // the newest slot that got a picture
+    double seen;          // where the newest picture falls, in slots
+    double spacing;       // usual distance between pictures, at most 1
+    double phase;         // usual distance of a picture from its slot
+} Timeline;
+
+static int64_t clock_offset_ns(void) {
+    struct timespec real;
+    uint64_t before = monotonic_ns();
+    clock_gettime(CLOCK_REALTIME, &real);
+    uint64_t mono = before + (monotonic_ns() - before) / 2;
+    return (int64_t)real.tv_sec * 1000000000LL + real.tv_nsec - (int64_t)mono;
+}
+
+// Puts slot 0 at the full frame nearest to `at_ns`. FFmpeg rounds times to
+// full frames since 1970, so any other choice would move the picture against
+// the sound and against the time that READY reports.
+static void timeline_start(Timeline *t, int fps, uint64_t at_ns) {
+    int64_t offset = clock_offset_ns();
+    uint64_t real = at_ns + (uint64_t)offset;
+    uint64_t rate = (uint64_t)fps, sec = real / 1000000000ULL;
+    memset(t, 0, sizeof(*t));
+    t->fps = fps;
+    t->offset_ns = offset;
+    t->zero_frame = sec * rate + (real % 1000000000ULL * rate + 500000000ULL) / 1000000000ULL;
+    t->zero_ns = t->zero_frame / rate * 1000000000ULL +
+                 t->zero_frame % rate * 1000000000ULL / rate - (uint64_t)offset;
+    t->spacing = 1;
+}
+
+// The time of a slot in microseconds since 1970.
+static uint64_t slot_us(const Timeline *t, int64_t slot) {
+    uint64_t frame = t->zero_frame + (uint64_t)slot, rate = (uint64_t)t->fps;
+    return frame / rate * 1000000ULL + frame % rate * 1000000ULL / rate;
+}
+
+static double timeline_pos(const Timeline *t, uint64_t ns) {
+    return (double)((int64_t)ns - (int64_t)t->zero_ns) * t->fps / 1e9;
+}
+
+static double within(double v, double limit) {
+    return v > limit ? limit : v < -limit ? -limit : v;
+}
+
+// Finds the slot for a new picture that was on the screen at `at_ns`, or -1
+// when it is early and the picture after it should fit the next slot better.
+//
+// Rounding to the nearest slot would stutter: when the screen's refresh falls
+// between two slots, the least jitter rounds one picture up and the next one
+// down, and a frame repeats while another is lost. So the slots follow the
+// rhythm of the pictures (`phase`), up to a quarter of their distance.
+static int64_t timeline_slot(Timeline *t, uint64_t at_ns) {
+    double pos = timeline_pos(t, at_ns);
+    double step = pos - t->seen;
+    t->seen = pos;
+    t->spacing += (within(step, 1) - t->spacing) / 16;
+    double limit = t->spacing / 4;
+    double late = pos - (double)(t->last + 1);
+    double skipped = late - t->phase + t->spacing / 2;
+    if (skipped < 0) {
+        t->phase = within((t->phase + within(late + t->spacing, limit)) / 2, limit);
+        return -1;
+    }
+    int64_t skip = (int64_t)skipped;
+    late -= (double)skip;
+    if (skip > 0) {
+        t->phase = within((t->phase + within(late, limit)) / 2, limit);
+    } else {
+        t->phase = within(t->phase + (late - t->phase) / 8, limit);
+    }
+    return t->last + 1 + skip;
+}
+
+// ---------------------------------------------------------------------------
 // FFmpeg child
 // ---------------------------------------------------------------------------
+
+// Frames travel as uncompressed video in a live Matroska stream, so that each
+// one carries its own time. FFmpeg can only stamp raw video when it has read
+// it: the first frame late by its start-up time, the others by its load.
+typedef struct {
+    uint8_t data[512];
+    size_t len;
+} Ebml;
+
+static void ebml_be(Ebml *e, uint64_t v, int bytes) {
+    while (bytes-- > 0) e->data[e->len++] = (uint8_t)(v >> (bytes * 8));
+}
+
+// Starts an element of `size` bytes. Ids are written as the specification
+// prints them; sizes always take eight bytes here.
+static void ebml_start(Ebml *e, uint32_t id, uint64_t size) {
+    ebml_be(e, id, id >> 24 ? 4 : id >> 16 ? 3 : id >> 8 ? 2 : 1);
+    ebml_be(e, size | 1ULL << 56, 8);
+}
+
+static void ebml_uint(Ebml *e, uint32_t id, uint64_t v) {
+    ebml_start(e, id, 8);
+    ebml_be(e, v, 8);
+}
+
+static void ebml_bytes(Ebml *e, uint32_t id, const void *bytes, size_t len) {
+    ebml_start(e, id, len);
+    memcpy(e->data + e->len, bytes, len);
+    e->len += len;
+}
+
+enum {
+    MKV_CLUSTER = 0x1F43B675,
+    MKV_TIMESTAMP = 0xE7,
+    MKV_SIMPLE_BLOCK = 0xA3,
+};
+
+// Everything before the first frame, up to and including the id of a first
+// cluster: that is where FFmpeg stops reading while it opens the input.
+static void mkv_head(Ebml *e, uint32_t w, uint32_t h, int fps) {
+    Ebml doc = {.len = 0}, info = {.len = 0}, color = {.len = 0}, video = {.len = 0}, track = {.len = 0};
+    ebml_bytes(&doc, 0x4282, "matroska", 8);
+    ebml_uint(&doc, 0x4287, 4);
+    ebml_uint(&doc, 0x4285, 2);
+    ebml_uint(&info, 0x2AD7B1, 1000);  // times are in microseconds
+    ebml_uint(&color, 0x55B1, 6);  // BT.601
+    ebml_uint(&color, 0x55B9, 1);  // video range
+    ebml_uint(&color, 0x55BA, 1);  // the curve and the primaries of BT.709
+    ebml_uint(&color, 0x55BB, 1);
+    ebml_uint(&video, 0xB0, w);
+    ebml_uint(&video, 0xBA, h);
+    ebml_bytes(&video, 0x2EB524, "NV12", 4);
+    ebml_bytes(&video, 0x55B0, color.data, color.len);
+    ebml_uint(&track, 0xD7, 1);
+    ebml_uint(&track, 0x73C5, 1);
+    ebml_uint(&track, 0x83, 1);  // video
+    ebml_uint(&track, 0x23E383, 1000000000ULL / (uint64_t)fps);
+    ebml_bytes(&track, 0x86, "V_UNCOMPRESSED", 14);
+    ebml_bytes(&track, 0xE0, video.data, video.len);
+
+    ebml_bytes(e, 0x1A45DFA3, doc.data, doc.len);
+    ebml_be(e, 0x18538067, 4);  // the segment, of unknown size
+    ebml_be(e, 0x01FFFFFFFFFFFFFFULL, 8);
+    ebml_bytes(e, 0x1549A966, info.data, info.len);
+    ebml_start(e, 0x1654AE6B, track.len + 9);
+    ebml_bytes(e, 0xAE, track.data, track.len);
+    ebml_be(e, MKV_CLUSTER, 4);
+}
+
+// What comes before a frame's pixels: a cluster of its own with its time.
+static void mkv_frame(Ebml *e, uint64_t us, size_t pixels) {
+    ebml_start(e, MKV_CLUSTER, 17 + 9 + 4 + pixels);
+    ebml_uint(e, MKV_TIMESTAMP, us);
+    ebml_start(e, MKV_SIMPLE_BLOCK, 4 + pixels);
+    ebml_be(e, 0x81000080, 4);  // track 1, at the cluster's time, a keyframe
+}
 
 typedef struct {
     pid_t pid;
     int fd;
     uint32_t w;
     uint32_t h;
+    int fps;
+    uint64_t spawned_ns;
+    bool head_read;
+    bool open;
 } Encoder;
 
-static bool spawn_encoder(CaptureApp *app, Encoder *enc, uint32_t w, uint32_t h,
-                          const char *pix_fmt) {
-    char size[32], fps[16];
-    snprintf(size, sizeof(size), "%ux%u", w, h);
-    snprintf(fps, sizeof(fps), "%d", app->target_fps);
+// The recorder's sound filters count from this: the time they are set up, which
+// comes late and drops the first sounds. The helper puts in the time of slot 0.
+#define SOUND_START "RTCSTART/1000000"
+// FFmpeg takes this long to start and open the sound; slot 0 comes after it.
+#define SOUND_LEAD_NS 200000000ULL
 
+static bool records_sound(const CaptureApp *app) {
+    for (int i = 0; i < app->ffmpeg_tail_len; i++) {
+        if (strstr(app->ffmpeg_tail[i], SOUND_START)) return true;
+    }
+    return false;
+}
+
+static bool spawn_encoder(CaptureApp *app, Encoder *enc, uint32_t w, uint32_t h,
+                          const char *sound_start) {
+    // FFmpeg leaves frames waiting while the sound is behind or the encoder
+    // starts. Room for up to half a second of them, within 256 MB, keeps the
+    // pipe from filling up, which would drop frames.
+    uint64_t room = (256ULL << 20) / nv12_size(w, h);
+    uint64_t most = (uint64_t)app->target_fps / 2;
+    char queue[16];
+    snprintf(queue, sizeof(queue), "%d", (int)(room > most ? most : room < 4 ? 4 : room));
     const char *head[] = {
         "ffmpeg", "-hide_banner", "-nostats", "-loglevel", "error", "-y",
-        "-f", "rawvideo", "-pix_fmt", pix_fmt, "-video_size", size, "-framerate", fps,
-        "-use_wallclock_as_timestamps", "1", "-thread_queue_size", "4", "-i", "pipe:0",
+        "-f", "matroska", "-thread_queue_size", queue, "-i", "pipe:0",
     };
-    size_t head_len = sizeof(head) / sizeof(head[0]);
-    char **argv = calloc(head_len + (size_t)app->ffmpeg_tail_len + 1, sizeof(char *));
-    if (!argv) return false;
-    for (size_t i = 0; i < head_len; i++) argv[i] = (char *)head[i];
-    for (int i = 0; i < app->ffmpeg_tail_len; i++) argv[head_len + i] = app->ffmpeg_tail[i];
+    GPtrArray *argv = g_ptr_array_new_with_free_func(g_free);
+    for (size_t i = 0; i < G_N_ELEMENTS(head); i++) g_ptr_array_add(argv, g_strdup(head[i]));
+    for (int i = 0; i < app->ffmpeg_tail_len; i++) {
+        char **parts = g_strsplit(app->ffmpeg_tail[i], SOUND_START, -1);
+        g_ptr_array_add(argv, g_strjoinv(sound_start, parts));
+        g_strfreev(parts);
+    }
+    g_ptr_array_add(argv, NULL);
+    // For frames this large, FFmpeg would get fresh memory from the kernel each
+    // time, page by page, which takes longer than reading them. This lets it use
+    // the same memory again.
+    char **env = g_get_environ();
+    env = g_environ_setenv(env, "MALLOC_ARENA_MAX", "1", FALSE);
+    env = g_environ_setenv(env, "MALLOC_MMAP_THRESHOLD_", "1073741824", FALSE);
+    env = g_environ_setenv(env, "MALLOC_TRIM_THRESHOLD_", "4294967296", FALSE);
 
     int fds[2];
     if (pipe2(fds, O_CLOEXEC) < 0) {
-        free(argv);
+        g_ptr_array_free(argv, TRUE);
+        g_strfreev(env);
         return false;
     }
     pid_t pid = fork();
     if (pid < 0) {
         close(fds[0]);
         close(fds[1]);
-        free(argv);
+        g_ptr_array_free(argv, TRUE);
+        g_strfreev(env);
         return false;
     }
     if (pid == 0) {
@@ -349,14 +740,15 @@ static bool spawn_encoder(CaptureApp *app, Encoder *enc, uint32_t w, uint32_t h,
         int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
         if (devnull >= 0) dup2(devnull, STDOUT_FILENO);
         signal(SIGPIPE, SIG_DFL);
-        execvp("ffmpeg", argv);
+        execvpe("ffmpeg", (char **)argv->pdata, env);
         static const char msg[] = "hypergsr-pw-capture: cannot run ffmpeg\n";
         ssize_t r = write(STDERR_FILENO, msg, sizeof(msg) - 1);
         (void)r;
         _exit(127);
     }
     close(fds[0]);
-    free(argv);
+    g_ptr_array_free(argv, TRUE);
+    g_strfreev(env);
     // Set the group from both sides so a kill(-pid) right after ENCODER
     // cannot race the child's own setpgid.
     setpgid(pid, pid);
@@ -369,7 +761,35 @@ static bool spawn_encoder(CaptureApp *app, Encoder *enc, uint32_t w, uint32_t h,
     enc->fd = fds[1];
     enc->w = w;
     enc->h = h;
-    return true;
+    enc->fps = app->target_fps;
+    enc->spawned_ns = monotonic_ns();
+    Ebml e = {.len = 0};
+    mkv_head(&e, w, h, enc->fps);
+    return write(enc->fd, e.data, e.len) == (ssize_t)e.len;
+}
+
+// Whether FFmpeg has opened all its inputs and waits for the first frame; -1
+// when it has ended. It reads the head to open the video, and what follows, an
+// empty cluster, only once the sound is open too and it begins to work.
+static int encoder_open(Encoder *enc) {
+    struct pollfd out = {.fd = enc->fd};
+    if (poll(&out, 1, 0) > 0) return -1;
+    int unread = 0;
+    if (enc->open || (ioctl(enc->fd, FIONREAD, &unread) == 0 && unread > 0)) return enc->open;
+    if (enc->head_read) return enc->open = true;
+    static const uint8_t empty[] = {0x82, 0xEC, 0x80};
+    enc->head_read = true;
+    return write(enc->fd, empty, sizeof(empty)) == sizeof(empty) ? 0 : -1;
+}
+
+// Sends the picture for one slot of the timeline.
+static bool send_picture(Encoder *enc, uint64_t us, const uint8_t *pixels, struct pollfd *stop_fds,
+                         int nstop) {
+    Ebml e = {.len = 0};
+    size_t len = nv12_size(enc->w, enc->h);
+    mkv_frame(&e, us, len);
+    return write_all(enc->fd, e.data, e.len, stop_fds, nstop) &&
+           write_all(enc->fd, pixels, len, stop_fds, nstop);
 }
 
 // Closes FFmpeg's input and waits for it to write the trailer. Returns true
@@ -432,6 +852,8 @@ static bool stop_signalled(struct pollfd *fds, int nfds) {
 
 static void track_time_zero(CaptureApp *app, uint64_t ns, uint32_t w, uint32_t h) {
     pthread_mutex_lock(&app->track_lock);
+    app->frame_w = w;
+    app->frame_h = h;
     if (app->track) {
         fprintf(app->track, "T %llu %u %u\n", (unsigned long long)ns, w, h);
         fflush(app->track);
@@ -446,6 +868,61 @@ static void track_close(CaptureApp *app) {
         app->track = NULL;
     }
     pthread_mutex_unlock(&app->track_lock);
+}
+
+static double seconds_between(uint64_t from_ns, uint64_t to_ns) {
+    return to_ns > from_ns ? (double)(to_ns - from_ns) / 1e9 : 0;
+}
+
+// Takes the newest picture, waiting up to `wait_ms` for one. False when the
+// screen has not changed.
+static bool next_picture(CaptureApp *app, Picture *shown, long wait_ms) {
+    pthread_mutex_lock(&app->frame_lock);
+    if (!app->has_new_picture) {
+        struct timespec deadline;
+        clock_gettime(CLOCK_MONOTONIC, &deadline);
+        deadline.tv_nsec += wait_ms * 1000000L;
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec++;
+            deadline.tv_nsec -= 1000000000L;
+        }
+        pthread_cond_timedwait(&app->frame_ready, &app->frame_lock, &deadline);
+    }
+    bool fresh = app->has_new_picture;
+    if (fresh) {
+        Picture old = *shown;
+        *shown = app->latest;
+        app->latest = old;
+        app->has_new_picture = false;
+    }
+    pthread_mutex_unlock(&app->frame_lock);
+    return fresh;
+}
+
+// How far into the recorded frame a centered picture begins, in width or in
+// height. A larger one begins before the frame does.
+static int32_t margin(uint32_t size, uint32_t frame) {
+    return size > frame ? -(int32_t)((size - frame) / 4 * 2) : (int32_t)((frame - size) / 4 * 2);
+}
+
+// Centers a picture of another size on the recorded one. FFmpeg cannot change
+// its input size mid-stream (a resized window).
+static void center_picture(const Picture *pic, uint8_t *out, uint32_t w, uint32_t h) {
+    uint32_t cw = pic->w < w ? pic->w : w, ch = pic->h < h ? pic->h : h;
+    int32_t mx = margin(pic->w, w), my = margin(pic->h, h);
+    uint32_t sx = mx < 0 ? (uint32_t)-mx : 0, sy = my < 0 ? (uint32_t)-my : 0;
+    uint32_t dx = mx > 0 ? (uint32_t)mx : 0, dy = my > 0 ? (uint32_t)my : 0;
+    const uint8_t *from = pic->data;
+    memset(out, 16, (size_t)w * h);
+    memset(out + (size_t)w * h, 128, (size_t)w * h / 2);
+    for (int half = 1; half <= 2; half++) {
+        for (uint32_t y = 0; y < ch / half; y++) {
+            memcpy(out + (size_t)(dy / half + y) * w + dx,
+                   from + (size_t)(sy / half + y) * pic->w + sx, cw);
+        }
+        out += (size_t)w * h;
+        from += (size_t)pic->w * pic->h;
+    }
 }
 
 static void *encoder_writer_thread(void *arg) {
@@ -465,89 +942,31 @@ static void *encoder_writer_thread(void *arg) {
         nfds++;
     }
 
-    const uint64_t interval_ns = 1000000000ULL / (uint64_t)app->target_fps;
     const uint64_t started_ns = monotonic_ns();
-    Encoder enc = {.pid = 0, .fd = -1, .w = 0, .h = 0};
-    uint8_t *buf = NULL;
-    size_t buf_size = 0;
-    uint32_t buf_w = 0, buf_h = 0;
-    const char *buf_fmt = NULL;
-    uint64_t sent_serial = 0;
-    uint64_t last_write_ns = 0;
-    bool warned_resize = false;
-    bool partial_write = false;
+    Encoder enc = {.fd = -1};
+    Timeline line = {0};
+    Picture pic = {0};       // what the screen shows
+    uint8_t *fitted = NULL;  // the same at the recorded size, once that differs
+    bool early = false;      // `pic` waits for its slot, or for a better picture
+    const bool sound = records_sound(app);
+    uint64_t last_write_ns = 0, longest_write_ns = 0, sent = 0;
+    bool cut_short = false;
+    bool encoder_gone = false;
     uint64_t ready_ns = 0;
-    uint64_t last_fresh_ns = 0;
+    uint64_t last_fresh_ns = 0, clock_right_ns = 0;
     uint64_t seen_cursor_updates = 0;
     bool stalled = false;
     int exit_code = 0;
 
     while (!stop_signalled(fds, nfds)) {
+        bool fresh = next_picture(app, &pic, enc.pid && !enc.open ? 2 : 20);
         uint64_t now = monotonic_ns();
-        if (last_write_ns && now - last_write_ns < interval_ns) {
-            sleep_ns(interval_ns - (now - last_write_ns));
-            continue;
-        }
-
-        bool fresh = false;
-        pthread_mutex_lock(&app->frame_lock);
-        if (app->frame_serial == sent_serial || !app->has_first_frame) {
-            // Sleep until PipeWire delivers a frame, waking regularly to
-            // check for a stop request and send keepalives.
-            struct timespec deadline;
-            clock_gettime(CLOCK_MONOTONIC, &deadline);
-            deadline.tv_nsec += 20000000L;
-            if (deadline.tv_nsec >= 1000000000L) {
-                deadline.tv_sec++;
-                deadline.tv_nsec -= 1000000000L;
-            }
-            pthread_cond_timedwait(&app->frame_ready, &app->frame_lock, &deadline);
-        }
-        if (app->has_first_frame && app->latest_frame && app->frame_serial != sent_serial) {
-            sent_serial = app->frame_serial;
-            if (enc.pid > 0 && buf && (app->frame_w != enc.w || app->frame_h != enc.h)) {
-                // FFmpeg cannot change raw input size mid-stream (a resized
-                // window), so the new image is centered on the recorded size.
-                if (!warned_resize) {
-                    log_err("stream resized to %ux%u; centering it in %ux%u", app->frame_w,
-                            app->frame_h, enc.w, enc.h);
-                    warned_resize = true;
-                }
-                uint32_t cw = app->frame_w < enc.w ? app->frame_w : enc.w;
-                uint32_t ch = app->frame_h < enc.h ? app->frame_h : enc.h;
-                uint32_t sx = (app->frame_w - cw) / 2, sy = (app->frame_h - ch) / 2;
-                uint32_t dx = (enc.w - cw) / 2, dy = (enc.h - ch) / 2;
-                memset(buf, 0, buf_size);
-                for (uint32_t y = 0; y < ch; y++) {
-                    memcpy(buf + ((size_t)(dy + y) * enc.w + dx) * 4,
-                           app->latest_frame + ((size_t)(sy + y) * app->frame_w + sx) * 4,
-                           (size_t)cw * 4);
-                }
-                fresh = true;
-            } else {
-                if (buf_size != app->latest_frame_size) {
-                    free(buf);
-                    buf_size = app->latest_frame_size;
-                    buf = malloc(buf_size);
-                }
-                if (buf) {
-                    memcpy(buf, app->latest_frame, buf_size);
-                    buf_w = app->frame_w;
-                    buf_h = app->frame_h;
-                    buf_fmt = app->pix_fmt;
-                    fresh = true;
-                }
-            }
-        }
-        pthread_mutex_unlock(&app->frame_lock);
-
-        now = monotonic_ns();
         uint64_t paused = __atomic_load_n(&app->paused_since_ns, __ATOMIC_RELAXED);
         if (paused && now > paused && now - paused > PAUSED_LOST_NS) {
-            stream_lost("the screen-cast stream stopped");
+            stream_lost("the screen-cast stream stopped", paused);
             continue;
         }
-        if (!buf) {
+        if (!pic.data) {
             if (now - started_ns > (uint64_t)FIRST_FRAME_TIMEOUT_S * 1000000000ULL) {
                 emit("ERROR no frames arrived from the screen-cast stream");
                 exit_code = EXIT_NO_FRAMES;
@@ -555,30 +974,89 @@ static void *encoder_writer_thread(void *arg) {
             }
             continue;
         }
-        if (enc.pid == 0 && !spawn_encoder(app, &enc, buf_w, buf_h, buf_fmt)) {
-            emit("ERROR cannot start ffmpeg: %s", strerror(errno));
-            exit_code = EXIT_ENCODER;
-            break;
-        }
-
-        // Only new frames are sent, plus a keepalive on a still screen; the
-        // wall-clock timestamps let FFmpeg fill the gaps at a constant rate.
-        if (fresh || now - last_write_ns >= KEEPALIVE_NS) {
-            if (!write_frame(enc.fd, buf, (size_t)enc.w * enc.h * 4, fds, nfds)) {
-                // A frame was cut short; another full frame after it would
-                // misalign the raw stream, so no tail frame is written.
-                partial_write = true;
-                if (errno == ETIMEDOUT && stop_signalled(fds, nfds)) break;
-                emit("ERROR ffmpeg stopped accepting frames (%s)", strerror(errno));
+        if (enc.pid == 0) {
+            // Sound and picture begin together, at a time both know beforehand.
+            char start[32] = SOUND_START;
+            if (sound) {
+                timeline_start(&line, app->target_fps, now + SOUND_LEAD_NS);
+                uint64_t us = slot_us(&line, 0);
+                snprintf(start, sizeof(start), "%llu.%06llu", (unsigned long long)(us / 1000000),
+                         (unsigned long long)(us % 1000000));
+            }
+            if (!spawn_encoder(app, &enc, pic.w, pic.h, start)) {
+                emit("ERROR cannot start ffmpeg: %s", strerror(errno));
                 exit_code = EXIT_ENCODER;
                 break;
             }
-            if (last_write_ns == 0) {
-                track_time_zero(app, now, enc.w, enc.h);
-                emit("READY %u %u %llu", enc.w, enc.h, (unsigned long long)now);
-                ready_ns = now;
+        }
+        if (fresh && (pic.w != enc.w || pic.h != enc.h)) {
+            if (!fitted) {
+                log_err("stream resized to %ux%u; centering it in %ux%u", pic.w, pic.h, enc.w, enc.h);
+                fitted = malloc(nv12_size(enc.w, enc.h));
             }
+            if (fitted) center_picture(&pic, fitted, enc.w, enc.h);
+        }
+        if (!enc.open) {
+            int open = encoder_open(&enc);
+            if (open < 0 || now > enc.spawned_ns + WRITE_STALL_NS) {
+                emit(sound ? "ERROR the sound could not be opened; check the microphone or turn sound off"
+                           : "ERROR the video encoder failed");
+                exit_code = EXIT_ENCODER;
+                break;
+            }
+            if (!open) continue;
+        }
+        if (sound && now < line.zero_ns) continue;
+        // The sound follows the wall clock, the picture does not.
+        int64_t moved = sound ? clock_offset_ns() - line.offset_ns : 0;
+        if (moved > CLOCK_MOVED_NS || moved < -CLOCK_MOVED_NS) {
+            stream_lost("the computer slept or its clock was changed", clock_right_ns);
+            continue;
+        }
+        clock_right_ns = now;
+        bool fits = pic.w == enc.w && pic.h == enc.h;
+        const uint8_t *pixels = fits ? pic.data : fitted;
+
+        // Only new pictures are sent, plus a keepalive on a still screen;
+        // FFmpeg fills the slots between them.
+        int64_t slot = -1;
+        if (!ready_ns) {
+            // A still screen may have sent its picture long ago.
+            bool recent = now - pic.at_ns < 2000000000ULL / (uint64_t)enc.fps;
+            if (!sound) timeline_start(&line, enc.fps, recent ? pic.at_ns : now);
+            slot = 0;
+        } else if (fresh) {
+            slot = timeline_slot(&line, pic.at_ns);
+            early = slot < 0;
+        } else if (early && timeline_pos(&line, now) > line.seen + 1.5) {
+            slot = line.last + 1;
+        } else if (now - last_write_ns >= KEEPALIVE_NS) {
+            // One slot back, which leaves the current one for a new picture.
+            slot = (int64_t)timeline_pos(&line, now) - 1;
+            if (slot <= line.last) slot = line.last + 1;
+        }
+        if (slot >= 0 && pixels) {
+            if (!send_picture(&enc, slot_us(&line, slot), pixels, fds, nfds)) {
+                // Another frame after one that was cut short would be read as
+                // the rest of it, so no tail frame is written.
+                cut_short = true;
+                if (errno == ETIMEDOUT && stop_signalled(fds, nfds)) break;
+                log_err("ffmpeg stopped accepting frames (%s)", strerror(errno));
+                encoder_gone = true;
+                break;
+            }
+            if (!ready_ns) {
+                ready_ns = line.zero_ns;
+                track_time_zero(app, ready_ns, enc.w, enc.h);
+                emit("READY %u %u %llu", enc.w, enc.h, (unsigned long long)ready_ns);
+                fresh = true;
+            }
+            line.last = slot;
+            early = false;
             last_write_ns = now;
+            uint64_t took = monotonic_ns() - now;
+            if (took > longest_write_ns) longest_write_ns = took;
+            sent++;
         }
         uint64_t cursor_updates = __atomic_load_n(&app->cursor_updates, __ATOMIC_RELAXED);
         bool cursor_moved = cursor_updates != seen_cursor_updates;
@@ -588,21 +1066,46 @@ static void *encoder_writer_thread(void *arg) {
             if (stalled) emit("FLOWING");
             stalled = false;
         } else if (ready_ns && !stalled && now - last_fresh_ns > STALL_REPORT_NS) {
-            emit("STALLED %.3f", (double)(last_fresh_ns - ready_ns) / 1e9);
+            emit("STALLED %.3f", seconds_between(ready_ns, last_fresh_ns));
             stalled = true;
         }
     }
 
     bool lost = __atomic_load_n(&g_stream_lost, __ATOMIC_ACQUIRE);
-    // One last copy of the current frame keeps a still tail in the file; a
-    // lost stream has frozen already, so it gets none.
-    if (exit_code == 0 && enc.fd >= 0 && last_write_ns && !partial_write && !lost) {
-        write_frame(enc.fd, buf, (size_t)enc.w * enc.h * 4, fds, nfds);
+    // One last copy of the current frame keeps a still tail in the file, for
+    // as long as the stream was there: somebody may be talking.
+    if (exit_code == 0 && ready_ns && !cut_short) {
+        int64_t slot = (int64_t)timeline_pos(&line, lost ? g_lost_ns : monotonic_ns());
+        if (early && slot <= line.last) slot = line.last + 1;
+        const uint8_t *pixels = pic.w == enc.w && pic.h == enc.h ? pic.data : fitted;
+        if (pixels && slot > line.last) send_picture(&enc, slot_us(&line, slot), pixels, fds, nfds);
     }
+    // Without a frame there is no file to finish, and FFmpeg may still be busy
+    // opening the sound.
+    if (!ready_ns && enc.pid > 0) kill(enc.pid, SIGKILL);
     bool clean = finish_encoder(&enc);
+    if (ready_ns) {
+        // Tells a slow screen from a slow encoder when a video is not smooth.
+        log_err("%.1f s: %llu pictures arrived, %llu sent, at most %.0f ms for one",
+                seconds_between(ready_ns, last_write_ns), (unsigned long long)app->pictures,
+                (unsigned long long)sent, (double)longest_write_ns / 1e6);
+    }
+    if (exit_code == 0 && encoder_gone) {
+        // Whatever is in the file can be played, and the recording can go on in
+        // another one. FFmpeg writes nothing before it has two seconds.
+        struct stat file;
+        if (stat(app->ffmpeg_tail[app->ffmpeg_tail_len - 1], &file) == 0 && file.st_size > 0) {
+            emit("LOST %.3f %s", seconds_between(ready_ns, last_write_ns),
+                 clean && sound ? "the sound server stopped" : "the video encoder stopped");
+            exit_code = EXIT_STREAM_LOST;
+        } else {
+            emit("ERROR the video encoder failed");
+            exit_code = EXIT_ENCODER;
+        }
+    }
     if (exit_code == 0 && lost) {
         if (last_write_ns) {
-            emit("LOST %.3f %s", (double)(last_fresh_ns - ready_ns) / 1e9, g_lost_reason);
+            emit("LOST %.3f %s", seconds_between(ready_ns, g_lost_ns), g_lost_reason);
             exit_code = EXIT_STREAM_LOST;
         } else {
             emit("ERROR %s", g_lost_reason);
@@ -613,7 +1116,8 @@ static void *encoder_writer_thread(void *arg) {
         emit("ERROR ffmpeg did not finish the file cleanly");
         exit_code = EXIT_ENCODER;
     }
-    free(buf);
+    free(fitted);
+    free(pic.data);
     track_close(app);
     fflush(stdout);
     _exit(exit_code);
@@ -696,24 +1200,6 @@ static gboolean on_stop_during_portal(gint fd, GIOCondition cond, gpointer user_
 // PipeWire stream
 // ---------------------------------------------------------------------------
 
-static const char *spa_fmt_to_ffmpeg_pix_fmt(uint32_t fmt) {
-    switch (fmt) {
-    case SPA_VIDEO_FORMAT_RGBx:
-    case SPA_VIDEO_FORMAT_RGBA:
-        return "rgb0";
-    case SPA_VIDEO_FORMAT_xBGR:
-    case SPA_VIDEO_FORMAT_ABGR:
-        return "0bgr";
-    case SPA_VIDEO_FORMAT_xRGB:
-    case SPA_VIDEO_FORMAT_ARGB:
-        return "0rgb";
-    case SPA_VIDEO_FORMAT_BGRx:
-    case SPA_VIDEO_FORMAT_BGRA:
-    default:
-        return "bgr0";
-    }
-}
-
 static void on_stream_param_changed(void *userdata, uint32_t id, const struct spa_pod *param) {
     CaptureApp *app = (CaptureApp *)userdata;
     if (!param || id != SPA_PARAM_Format) return;
@@ -727,32 +1213,30 @@ static void on_stream_param_changed(void *userdata, uint32_t id, const struct sp
     uint32_t h = app->format.info.raw.size.height;
     if (w == 0 || h == 0) return;
 
-    pthread_mutex_lock(&app->frame_lock);
-    size_t need = (size_t)w * h * 4;
-    if (app->latest_frame_size != need) {
-        free(app->latest_frame);
-        app->latest_frame = malloc(need);
-        app->latest_frame_size = app->latest_frame ? need : 0;
-        app->has_first_frame = false;
-    }
-    app->frame_w = w;
-    app->frame_h = h;
-    app->pix_fmt = spa_fmt_to_ffmpeg_pix_fmt(app->format.info.raw.format);
-    pthread_mutex_unlock(&app->frame_lock);
-
     uint8_t params_buf[2048];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(params_buf, sizeof(params_buf));
-    const struct spa_pod *params[2];
-    uint32_t n_params = 1;
+    const struct spa_pod *params[4];
+    uint32_t n_params = 3;
     params[0] = spa_pod_builder_add_object(
         &b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
         SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(8, 2, 16),
         SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
-        SPA_PARAM_BUFFERS_size, SPA_POD_Int((int)(w * h * 4)),
-        SPA_PARAM_BUFFERS_stride, SPA_POD_Int((int)(w * 4)),
+        // Rows may have padding at their end; some graphics drivers want that.
+        SPA_PARAM_BUFFERS_size,
+        SPA_POD_CHOICE_RANGE_Int((int)(w * h * 4), (int)(w * h * 4), INT32_MAX),
+        SPA_PARAM_BUFFERS_stride, SPA_POD_CHOICE_RANGE_Int((int)(w * 4), (int)(w * 4), INT32_MAX),
+        // No buffers in video memory: without a modifier nobody knows how their
+        // pixels are arranged, and the processor reads them very slowly.
         SPA_PARAM_BUFFERS_dataType,
-        SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr) |
-                                 (1 << SPA_DATA_DmaBuf)));
+        SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr)));
+    params[1] = spa_pod_builder_add_object(
+        &b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+        SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
+        SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header)));
+    params[2] = spa_pod_builder_add_object(
+        &b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+        SPA_PARAM_META_type, SPA_POD_Id(SPA_META_VideoTransform),
+        SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_videotransform)));
     if (app->track) {
         params[n_params++] = spa_pod_builder_add_object(
             &b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
@@ -865,6 +1349,16 @@ static void track_cursor(CaptureApp *app, struct spa_buffer *buffer) {
         id = app->bitmap_hidden ? 0 : app->shape_id;
     }
     int32_t x = mc->position.x, y = mc->position.y;
+    const struct spa_rectangle *size = &app->format.info.raw.size;
+    const bool lies = app->turned & 1;
+    const uint32_t w = lies ? size->height : size->width, h = lies ? size->width : size->height;
+    if (app->cosmic) upright_pointer(&x, &y, (int32_t)w, (int32_t)h, app->turned);
+    if (app->frame_w) {
+        // The picture of a resized window is moved, and cropped if it grew.
+        x += margin(w & ~1u, app->frame_w);
+        y += margin(h & ~1u, app->frame_h);
+        if (x < 0 || y < 0 || x >= (int32_t)app->frame_w || y >= (int32_t)app->frame_h) id = 0;
+    }
     if (id != app->last_id || (id && (x != app->last_x || y != app->last_y))) {
         uint64_t now = monotonic_ns();
         fprintf(app->track, "P %llu %d %d %u\n", (unsigned long long)now, x, y, id);
@@ -881,6 +1375,60 @@ static void track_cursor(CaptureApp *app, struct spa_buffer *buffer) {
     pthread_mutex_unlock(&app->track_lock);
 }
 
+// When the picture in a buffer was on the screen. Compositors that stamp their
+// buffers use CLOCK_MONOTONIC; without a sensible stamp it is now.
+static uint64_t picture_time(struct spa_buffer *buffer) {
+    uint64_t now = monotonic_ns();
+    const struct spa_meta_header *head =
+        spa_buffer_find_meta_data(buffer, SPA_META_Header, sizeof(*head));
+    if (!head || head->pts <= 0) return now;
+    int64_t age = (int64_t)now - head->pts;
+    return age > -100000000LL && age < 100000000LL ? (uint64_t)head->pts : now;
+}
+
+static void store_picture(CaptureApp *app, const uint8_t *src, size_t stride, uint32_t w,
+                          uint32_t h, uint64_t at_ns) {
+    Picture *pic = &app->incoming;
+    const uint32_t uw = app->turned & 1 ? h : w, uh = app->turned & 1 ? w : h;
+    // A window can have any size; an odd last row or column is left out.
+    w = uw & ~1u;
+    h = uh & ~1u;
+    size_t need = nv12_size(w, h);
+    if (need == 0) return;
+    if (pic->size != need) {
+        free(pic->data);
+        pic->data = malloc(need);
+        pic->size = pic->data ? need : 0;
+        if (!pic->data) return;
+    }
+    if (app->turned && app->upright_cols != w) {
+        free(app->upright);
+        app->upright = malloc((size_t)w * UPRIGHT_ROWS * 4);
+        app->upright_cols = app->upright ? w : 0;
+        if (!app->upright) return;
+    }
+    const uint32_t fmt = app->format.info.raw.format;
+    if (!app->turned) to_nv12(fmt, src, stride, pic->data, w, h, 0, h);
+    for (uint32_t top = 0; app->turned && top < h; top += UPRIGHT_ROWS) {
+        const uint32_t rows = h - top < UPRIGHT_ROWS ? h - top : UPRIGHT_ROWS;
+        upright_rows(src, stride, uw, uh, app->turned, top, rows, w, app->upright);
+        to_nv12(fmt, (const uint8_t *)app->upright, (size_t)w * 4, pic->data, w, h, top, rows);
+    }
+    pic->w = w;
+    pic->h = h;
+    pic->at_ns = at_ns;
+
+    pthread_mutex_lock(&app->frame_lock);
+    Picture old = app->latest;
+    app->latest = *pic;
+    *pic = old;
+    app->has_new_picture = true;
+    app->pictures++;
+    app->ever_streamed = true;
+    pthread_cond_signal(&app->frame_ready);
+    pthread_mutex_unlock(&app->frame_lock);
+}
+
 static void on_stream_process(void *userdata) {
     CaptureApp *app = (CaptureApp *)userdata;
     struct pw_buffer *b = pw_stream_dequeue_buffer(app->pw_stream);
@@ -890,6 +1438,9 @@ static void on_stream_process(void *userdata) {
         return;
     }
 
+    const struct spa_meta_videotransform *turned = spa_buffer_find_meta_data(
+        b->buffer, SPA_META_VideoTransform, sizeof(*turned));
+    app->turned = turned && turned->transform <= SPA_META_TRANSFORMATION_Flipped270 ? turned->transform : 0;
     if (app->track) track_cursor(app, b->buffer);
 
     struct spa_data *d = &b->buffer->datas[0];
@@ -907,7 +1458,7 @@ static void on_stream_process(void *userdata) {
         if (d->data) {
             src = (uint8_t *)d->data + d->chunk->offset;
             avail = d->maxsize > d->chunk->offset ? d->maxsize - d->chunk->offset : 0;
-        } else if ((d->type == SPA_DATA_MemFd || d->type == SPA_DATA_DmaBuf) && d->fd >= 0) {
+        } else if (d->type == SPA_DATA_MemFd && d->fd >= 0) {
             map_len = d->maxsize > 0 ? d->maxsize : (size_t)w * h * 4;
             mapped = mmap(NULL, map_len, PROT_READ, MAP_SHARED, (int)d->fd, d->mapoffset);
             if (mapped != MAP_FAILED) {
@@ -921,23 +1472,7 @@ static void on_stream_process(void *userdata) {
         // A producer that lies about sizes must not make us read past the buffer.
         if (src && (stride < row_bytes || avail < stride * (h - 1) + row_bytes)) src = NULL;
 
-        if (src) {
-            pthread_mutex_lock(&app->frame_lock);
-            if (app->latest_frame && app->latest_frame_size == row_bytes * h) {
-                if (stride == row_bytes) {
-                    memcpy(app->latest_frame, src, row_bytes * h);
-                } else {
-                    for (uint32_t y = 0; y < h; y++) {
-                        memcpy(app->latest_frame + y * row_bytes, src + y * stride, row_bytes);
-                    }
-                }
-                app->has_first_frame = true;
-                app->ever_streamed = true;
-                app->frame_serial++;
-                pthread_cond_signal(&app->frame_ready);
-            }
-            pthread_mutex_unlock(&app->frame_lock);
-        }
+        if (src) store_picture(app, src, stride, w, h, picture_time(b->buffer));
         if (mapped && mapped != MAP_FAILED) munmap(mapped, map_len);
     }
     pw_stream_queue_buffer(app->pw_stream, b);
@@ -961,7 +1496,7 @@ static void on_stream_state_changed(void *userdata, enum pw_stream_state old,
             char reason[200];
             snprintf(reason, sizeof(reason), "the screen-cast stream failed (%s)",
                      error ? error : "unknown");
-            stream_lost(reason);
+            stream_lost(reason, monotonic_ns());
         } else {
             emit("ERROR PipeWire stream failed (%s)", error ? error : "unknown");
             handle_stop_signal(0);
@@ -969,7 +1504,7 @@ static void on_stream_state_changed(void *userdata, enum pw_stream_state old,
     } else if (state == PW_STREAM_STATE_UNCONNECTED) {
         // The compositor ended the share (window closed, share revoked).
         if (streamed) {
-            stream_lost("the screen-cast stream was disconnected");
+            stream_lost("the screen-cast stream was disconnected", monotonic_ns());
         } else {
             handle_stop_signal(0);
         }
@@ -978,7 +1513,7 @@ static void on_stream_state_changed(void *userdata, enum pw_stream_state old,
 
 static void on_registry_global_remove(void *userdata, uint32_t id) {
     CaptureApp *app = (CaptureApp *)userdata;
-    if (id == app->pw_node_id) stream_lost("the screen-cast source went away");
+    if (id == app->pw_node_id) stream_lost("the screen-cast source went away", monotonic_ns());
 }
 
 static const struct pw_registry_events registry_events = {
@@ -1012,6 +1547,8 @@ int main(int argc, char **argv) {
     app.sources = XDP_OUTPUT_MONITOR;
     app.cursor_mode = XDP_CURSOR_MODE_EMBEDDED;
     app.pw_fd = -1;
+    const char *desktop = getenv("XDG_CURRENT_DESKTOP");
+    app.cosmic = desktop && strcasestr(desktop, "cosmic");
     const char *track_path = NULL;
 
     int i = 1;
@@ -1116,10 +1653,16 @@ int main(int argc, char **argv) {
     if (app.pw_registry) {
         pw_registry_add_listener(app.pw_registry, &app.registry_listener, &registry_events, &app);
     }
+    // A portal that does not drive the stream itself (COSMIC) is asked for one
+    // picture per cycle of the PipeWire graph, 47 a second by default. Two
+    // cycles per frame leave none out.
+    char latency[32];
+    snprintf(latency, sizeof(latency), "%d/48000", 48000 / (app.target_fps * 2));
     app.pw_stream = pw_stream_new(app.pw_core, "hypergsr-screencast",
                                   pw_properties_new(PW_KEY_MEDIA_TYPE, "Video",
                                                     PW_KEY_MEDIA_CATEGORY, "Capture",
-                                                    PW_KEY_MEDIA_ROLE, "Screen", NULL));
+                                                    PW_KEY_MEDIA_ROLE, "Screen",
+                                                    PW_KEY_NODE_LATENCY, latency, NULL));
     pw_stream_add_listener(app.pw_stream, &app.stream_listener, &stream_events, &app);
 
     uint8_t buf[1024];
